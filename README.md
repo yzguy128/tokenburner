@@ -38,8 +38,8 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 - **GPU layout at a glance.** Red cards for AMD, green for NVIDIA; `||` means tensor parallel and `+` means layer split.
 - **Labels.** A broken chain marks models labelled as uncensored, a magnifying glass with a cut chain those labelled as abliterated.
 - **Live memory.** System RAM, and the memory of up to four graphics cards.
-- **Get an engine from GitHub.** Paste its address. The app reads how it is built, checks for the tools you need and names the
-  command that installs the missing ones. You choose the folder and the graphics card; it downloads and builds the engine in a
+- **Get an engine from GitHub.** Paste its address. The app reads how it is built, checks for the tools you need, and **Fetch**
+  installs the missing ones in a terminal. You choose the folder and the graphics card; it downloads and builds the engine in a
   terminal and adds it to the list, with the icon from its repository. The model you are running reads the engine's guide and
   checks the build command. It knows CMake projects like llama.cpp and Rust projects; for others, enter the command from
   their guide.

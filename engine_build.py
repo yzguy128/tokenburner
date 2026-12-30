@@ -19,6 +19,7 @@ from engine_review import cut
 from engine_update import Source, git
 
 JOBS = engine_update.TRACKERS.with_name("builds")  # one file for each build that the app has not dealt with yet
+LIST = 12000  # characters of package names to send
 ROOM = 10  # GB of free disk space below which a build is likely to fail
 BACKENDS = {"hip": "ROCm (AMD)", "cuda": "CUDA (NVIDIA)", "vulkan": "Vulkan (AMD and NVIDIA)", "cpu": "No graphics card, processor only"}
 
@@ -30,13 +31,16 @@ PACKAGES = {
     "vulkan": ("libvulkan-dev", "vulkan-loader-devel vulkan-headers", "vulkan-icd-loader vulkan-headers"),
     "glslc": ("glslc", "glslc", "shaderc"),
     "python3": ("python3", "python3", "python"),
-    "cargo": "https://rustup.rs",
+    "cargo": ("rustup", "cargo", "rustup"),
     "hip": "https://rocm.docs.amd.com/projects/install-on-linux/en/latest/",
     "hipblas": "https://rocm.docs.amd.com/projects/install-on-linux/en/latest/",
     "cuda": "https://developer.nvidia.com/cuda-downloads",
 }
 BUILDING = re.compile(r"\b(build|compil|install|cmake|cargo|make |pip |rocm|cuda|vulkan|prerequisite|requirement)", re.I)
 INSTALLERS = (("apt", "sudo apt install"), ("dnf", "sudo dnf install"), ("pacman", "sudo pacman -S"))
+# Tools without a package that fits every system: what the names of their packages look like, for the model to choose from.
+FAMILIES = {"hip": r"^(lib)?(hip|roc)", "hipblas": r"^(lib)?(hip|roc)", "cuda": r"cuda"}
+RISKY = re.compile(r"driver|dkms|kernel|firmware|^linux-")  # a wrong one may leave the user without a picture
 
 
 @dataclass(frozen=True)
@@ -205,7 +209,7 @@ def tools(plan, backend, folder):
         place = rocm()
         found += [Tool("ROCm developer kit", bool(place), "hip"),
                   Tool("ROCm libraries hipBLAS and rocBLAS", bool(place) and all(any(
-                      (place / lib / "cmake" / name).is_dir() for lib in ("lib", "lib64")) for name in ("hipblas", "rocblas")), "hipblas")]
+                      any(place.glob(f"{lib}/cmake/{name}")) for lib in ("lib", "lib64", "lib/*-linux-gnu")) for name in ("hipblas", "rocblas")), "hipblas")]
     elif backend == "cuda":
         found.append(Tool("CUDA Toolkit", bool(nvcc()), "cuda"))
     elif backend == "vulkan":
@@ -231,15 +235,93 @@ def how_to_install(missing):
             pages.setdefault(kit, tool.label)
         elif kit and number is not None:
             names += kit[number].split()
-    return (f"{INSTALLERS[number][1]} {' '.join(dict.fromkeys(names))}" if names else ""), {label: page for page, label in pages.items()}
+    return install_command(names), {label: page for page, label in pages.items()}
+
+
+def install_command(names):
+    start = next((start for program, start in INSTALLERS if shutil.which(program)), "")
+    if not names or not start:
+        return ""
+    return f"{start} {' '.join(dict.fromkeys(names))}" + (" && rustup default stable" if "rustup" in names else "")
+
+
+def packages(tools):
+    """The names of the packages of this system that may hold tools the app has no package for."""
+    pattern = "|".join(sorted({FAMILIES[tool.package] for tool in tools if tool.package in FAMILIES}))
+    if not pattern:
+        return []
+    search = {"apt": ["apt-cache", "search", "--names-only", pattern], "pacman": ["pacman", "-Ssq", pattern],
+              "dnf": ["dnf", "-q", "repoquery", "--qf", "%{name}\\n", "*hip*", "*roc*", "*cuda*"]}
+    program = next((program for program, _ in INSTALLERS if shutil.which(program)), "")
+    if not program:
+        return []
+    listed = subprocess.run(search[program], capture_output=True, text=True, timeout=90).stdout
+    names = {line.split()[0] for line in listed.splitlines() if line.strip()}
+    return sorted(name for name in names if re.fullmatch(r"[a-z0-9][\w.+-]*", name) and re.search(pattern, name) and not RISKY.search(name)
+                  and not re.search(r"-(dbg|dbgsym|debuginfo|debugsource|doc|docs)$", name))
+
+
+def for_packages(plan, tools, names):
+    """The question which of these packages hold the missing tools."""
+    return f"""You help the user of Tokenburner install what is missing to build the engine {plan.name} ({plan.url}) from source.
+Computer: {system()}
+Missing:
+{chr(10).join(f"- {tool.label}" for tool in tools)}
+
+Packages this system offers:
+{" ".join(names)[:LIST]}
+
+Choose the fewest packages from this list that provide what is missing, with the files for developers. Use only names from the list. Do not choose packages for other tools.
+Answer with one line only: PACKAGES: and the names with spaces between them, or PACKAGES: none if the list does not hold them."""
+
+
+def chosen(answer, names):
+    """The packages an answer names, or [] if it names any that does not exist."""
+    _, mark, line = answer.rpartition("PACKAGES:")
+    said = line.strip().split("\n")[0].replace(",", " ").replace("`", " ").replace("*", " ").split()
+    return list(dict.fromkeys(said)) if mark and 0 < len(said) <= 12 and set(said) <= set(names) else []
+
+
+# $1 file for the state, $2 command
+FETCH = '''echo "run $$" > "$1"
+printf '%s\\n\\nThis asks for your password. It is not shown while you type.\\n\\n' "$2"
+bash -c "$2"
+code=$?
+echo "end $code" > "$1"
+if [ $code = 0 ]; then printf '\\nDone. Go back to Tokenburner.\\n'; sleep 4; exit; fi
+printf '\\nThe install did not finish. The lines above tell why.\\n'
+read -rp "Press Enter to close."'''
+
+
+def fetch(install):
+    """Returns the file that tells how an install gets on, and the command line for a terminal."""
+    handle, file = tempfile.mkstemp(prefix="tokenburner-fetch-")
+    os.close(handle)
+    return Path(file), ["bash", "-c", FETCH, "fetch", file, install]
+
+
+def fetch_state(file, since):
+    """"run", "done" or "failed". since: when it was started, by time.time()."""
+    try:
+        word, _, number = file.read_text().strip().partition(" ")
+        if word == "end":
+            return "done" if number == "0" else "failed"
+        if word == "run":
+            return "run" if Path(f"/proc/{number}").exists() or file.read_text().startswith("end") else "failed"
+        return "run" if time.time() - since < 60 else "failed"
+    except OSError:
+        return "failed"
+
+
+def system():
+    try:
+        return re.search(r'^PRETTY_NAME="?([^"\n]+)', Path("/etc/os-release").read_text(), re.M)[1]
+    except (OSError, TypeError):
+        return "Linux"
 
 
 def for_model(plan, backend, found, proposed, makers, limit):
     """The question to the model that runs on this computer: is this the right way to build the engine here?"""
-    try:
-        system = re.search(r'^PRETTY_NAME="?([^"\n]+)', Path("/etc/os-release").read_text(), re.M)[1]
-    except (OSError, TypeError):
-        system = "Linux"
     cards = " and ".join({"amd": "AMD", "nvidia": "NVIDIA"}.get(maker, maker) for maker in makers) or "no supported"
     if "amd" in makers and (targets := amd_targets()):
         cards += f" ({', '.join(targets)})"
@@ -248,7 +330,7 @@ def for_model(plan, backend, found, proposed, makers, limit):
 
 Engine: {plan.name}
 Repository: {plan.url}{f" (branch {plan.branch})" if plan.branch else ""}
-Computer: {system}, {cards} graphics cards
+Computer: {system()}, {cards} graphics cards
 The user wants to build it for: {BACKENDS.get(backend, "not chosen")}
 Tools the app looked for:
 {needs}

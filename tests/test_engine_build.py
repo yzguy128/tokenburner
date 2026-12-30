@@ -57,6 +57,7 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(eb.how_to_install(missing), ("sudo apt install cmake libvulkan-dev", {}))
             install, pages = eb.how_to_install([tool for tool in eb.tools(ggml, "hip", "/") if not tool.found and tool.package != "cmake"])
             self.assertEqual((install, list(pages)), ("", ["ROCm developer kit"]))
+            self.assertEqual(eb.install_command(["rustup"]), "sudo apt install rustup && rustup default stable")
         with patch.object(eb.shutil, "which", return_value=None):
             self.assertEqual([t.package for t in eb.tools(plan({"Cargo.toml": ""}), "", "/") if not t.found and t.package], ["git", "cargo", "compiler"])
 
@@ -71,6 +72,29 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(eb.advised("Fine.\nCOMMAND: `./make.sh --rocm`"), ("Fine.", "./make.sh --rocm"))
         for answer in ("No idea", "No.\nCOMMAND: none", "x\nCOMMAND: sudo make install"):
             self.assertEqual(eb.advised(answer)[1], "")
+
+    def test_model_chooses_from_real_packages(self):
+        listed = "libhipblas-dev - x\nhipcc - y\nrocm-dkms - z\nlibrocblas-doc - d\nchipmunk - no\n"
+        with patch.object(eb.shutil, "which", lambda name: name == "apt"), \
+                patch.object(eb.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, listed)):
+            names = eb.packages([eb.Tool("ROCm", False, "hip")])
+            self.assertEqual(eb.packages([eb.Tool("Git", False, "git")]), [])
+        self.assertEqual(names, ["hipcc", "libhipblas-dev"])
+        self.assertEqual(eb.chosen("Sure.\nPACKAGES: `hipcc, libhipblas-dev`", names), names)
+        for answer in ("hipcc", "PACKAGES: none", "PACKAGES: hipcc evil", "PACKAGES: hipcc; rm -rf x", "PACKAGES:"):
+            self.assertEqual(eb.chosen(answer, names), [])
+
+    def test_fetch_tells_how_it_ends(self):
+        for command, state in (("true", "done"), ("false", "failed")):
+            file, script = eb.fetch(command)
+            self.assertEqual(eb.fetch_state(file, eb.time.time()), "run")
+            self.assertEqual(eb.fetch_state(file, 0), "failed")
+            script[2] = script[2].replace("sleep 4", "")
+            subprocess.run(script, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+            self.assertEqual(eb.fetch_state(file, 0), state)
+            file.write_text("run 999999999")
+            self.assertEqual(eb.fetch_state(file, 0), "failed")
+            file.unlink()
 
     def test_cards(self):
         with tempfile.TemporaryDirectory() as temp:

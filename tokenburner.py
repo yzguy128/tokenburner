@@ -627,6 +627,7 @@ headerbar {background:#202122; color:#edf0f1; border-bottom:1px solid #292e30;}
 .strong {font-weight:bold; font-size:15px;}
 .subtle {color:#a3aeb3; font-size:13px;}
 .accent {color:#ff995e;}
+.good {color:#5fd38a;}
 .panel button {background:#202628; box-shadow:none; text-shadow:none; border:1px solid #343b3d;
   border-radius:5px; padding:6px 13px; color:#edf0f1; font-weight:bold;}
 .panel button:hover {background:#30383b;}
@@ -2399,8 +2400,8 @@ class EngineApp(Gtk.Application):
         command = Gtk.Entry(placeholder_text="Leave it empty to download only")
         command.update_property([Gtk.AccessibleProperty.LABEL], ["Build command"])
         content.append(command)
-        server, chats, closed, turn = [], [], [], [0]
-        help_area, who = self.helper("check this command against the engine's guide", lambda *found: (server.append(found), ask()))
+        server, chats, finders, closed, turn = [], [], [], [], [0]
+        help_area, who = self.helper("check this command against the engine's guide", lambda *found: (server.append(found), check(), ask()))
         content.append(help_area)
         advice = label("")
         advice.set_wrap(True)
@@ -2452,7 +2453,7 @@ class EngineApp(Gtk.Application):
 
         def close(_):
             closed.append(True)
-            for chat in chats:  # so the model does not write on for nobody
+            for chat in (*chats, *finders):  # so the model does not write on for nobody
                 chat.cancel()
         dialog.connect("destroy", close)
         notes = []
@@ -2481,29 +2482,128 @@ class EngineApp(Gtk.Application):
         def backend():
             return plan.backends[picker.get_selected()] if picker else ""
 
+        install, seeking, fetched = {"kits": set()}, set(), set()
+        suggested, outcome = [""], [""]
+
+        def fetch(text, kits):
+            """Install packages in a terminal, and watch until they are there."""
+            if install["kits"]:
+                return
+            file, script = engine_build.fetch(text)
+            try:
+                subprocess.Popen(engine_process.in_terminal(shutil.which, "Install tools", Path.home(), script), start_new_session=True)
+            except OSError as exc:
+                file.unlink(missing_ok=True)
+                outcome[0] = str(exc)
+                check()
+                return
+            since, outcome[0] = time.time(), ""
+            install["kits"] = set(kits)
+            check()
+
+            def watch():
+                state = engine_build.fetch_state(file, since)
+                if closed:
+                    return False  # the terminal goes on by itself
+                if state == "run":
+                    return True
+                file.unlink(missing_ok=True)
+                install["kits"] = set()
+                left = [tool for tool in engine_build.tools(plan, backend(), folder.get_text().strip() or "/") if not tool.found and tool.package in kits]
+                fetched.update(set(kits) - {tool.package for tool in left})
+                suggested[0] = ""
+                outcome[0] = "" if not left else "The install did not finish. Try again, or run the command yourself." if state == "failed" else \
+                    "The install finished, but this is still missing. Your system's packages may be too old or not the right ones."
+                check()
+                ask()
+                return False
+            GLib.timeout_add(1000, watch)
+
+        def seek(tools):
+            """Let the model choose from the packages this system has. Installs nothing."""
+            (key, port), names = server[0], []
+            seeking.update(tool.package for tool in tools)
+            outcome[0] = ""
+            finder = engine_review.Chat(port)
+            finders.append(finder)
+            check()
+
+            def found(text, problem):
+                if not closed:
+                    seeking.clear()
+                    suggested[0], outcome[0] = text, problem
+                    check()
+                return False
+
+            def run():
+                try:
+                    names.extend(engine_build.packages(tools))
+                    picked = engine_build.chosen(engine_review.ask_patiently(
+                        finder, [engine_build.for_packages(plan, tools, names)], lambda _: None), names) if names else []
+                    GLib.idle_add(found, engine_build.install_command(picked), "" if picked else
+                                  "No fitting packages were found for this system. Use the maker's guide below.")
+                except Exception as exc:  # whatever a server answers
+                    GLib.idle_add(found, "", f"{profile(key)[0]} could not help: {exc}")
+            threading.Thread(target=run, daemon=True).start()
+
         def check(*_):
             """Look for the tools again."""
             clear(needs)
             found = engine_build.tools(plan, backend(), folder.get_text().strip() or "/")
             missing = [tool for tool in found if not tool.found]
-            there = label("✓  " + "  ·  ".join(f"{tool.label} ({tool.note})" if tool.note else tool.label for tool in found if tool.found))
+            fresh = [tool for tool in found if tool.found and tool.package in fetched]
+            there = label("✓  " + "  ·  ".join(f"{tool.label} ({tool.note})" if tool.note else tool.label
+                                              for tool in found if tool.found and tool not in fresh))
             there.set_wrap(True)
             there.set_max_width_chars(70)
             needs.append(there)
+            for tool in fresh:
+                needs.append(label(f"✓  {tool.label}  ·  installed", "good"))
             for tool in missing:
-                needs.append(label(f"✗  {tool.label}  ·  " + (f"{tool.note}, not enough" if tool.note else "missing"), "accent"))
-            install, pages = engine_build.how_to_install(missing)
-            if install:
+                if tool.package and tool.package in (install["kits"] | seeking):
+                    line = box(gap=8)
+                    line.append(Gtk.Spinner(spinning=True))
+                    line.append(label(f"{tool.label}  ·  " + ("the model is looking for its packages…" if tool.package in seeking else
+                                                               "installing. The terminal asks for your password."), "accent"))
+                    needs.append(line)
+                else:
+                    needs.append(label(f"✗  {tool.label}  ·  " + (f"{tool.note}, not enough" if tool.note else "missing"), "accent"))
+            if install["kits"]:
+                ready[0] = False
+                show_action()
+                return
+            if outcome[0] and missing:
+                note = label(outcome[0], "accent")
+                note.set_wrap(True)
+                note.set_max_width_chars(70)
+                needs.append(note)
+            known, pages = engine_build.how_to_install(missing)
+            hard = [tool for tool in missing if tool.package in engine_build.FAMILIES]
+            easy = {tool.package for tool in missing if tool.package} - {tool.package for tool in hard}
+            offers = [(known, easy, "")] if known else []
+            if suggested[0] and hard:
+                offers.append((suggested[0], {tool.package for tool in hard}, f"Suggested by {profile(server[0][0])[0]}. Check it first; it can be wrong."))
+            for text, kits, about in offers:
+                if about:
+                    needs.append(label(about, "subtle"))
                 line = box(gap=8)
-                text = label(install, "commit", True)
-                text.set_selectable(True)
-                text.set_wrap(True)
-                text.set_max_width_chars(60)
-                line.append(text)
-                line.append(button("Copy", lambda: self.window.get_clipboard().set(install), "quiet"))
+                shown = label(text, "commit", True)
+                shown.set_selectable(True)
+                shown.set_wrap(True)
+                shown.set_max_width_chars(56)
+                line.append(shown)
+                line.append(button("Copy", lambda text=text: self.window.get_clipboard().set(text), "quiet"))
+                item = button("Install" if about else "Fetch", lambda text=text, kits=kits: fetch(text, kits))
+                item.set_tooltip_text("Run this command in a terminal. It asks for your password there.")
+                line.append(item)
                 needs.append(line)
             for name, url in pages.items():
-                item = button(f"How to install: {name}", lambda url=url: self.open_page(url), "quiet")
+                line = box(gap=8)
+                line.append(button(f"How to install: {name}", lambda url=url: self.open_page(url), "quiet"))
+                needs.append(line)
+            if hard and server and not seeking and not suggested[0]:
+                item = button("Fetch with the model's help", lambda: seek(hard))
+                item.set_tooltip_text("The running model looks for the right packages. You see them before anything is installed.")
                 item.set_halign(Gtk.Align.START)
                 needs.append(item)
             if missing:
@@ -2516,6 +2616,7 @@ class EngineApp(Gtk.Application):
         def show_action(*_):
             building = command.get_text().strip()
             go.set_label("Download only" if not building else "Download and build" if ready[0] else "Build anyway")
+            go.set_sensitive(not (building and install["kits"]))  # not with half of its tools
         ready = [True]
 
         def propose(*_):
@@ -2523,6 +2624,7 @@ class EngineApp(Gtk.Application):
             if command.get_text() == proposed[0]:
                 proposed[0] = engine_build.command(plan, backend())
                 command.set_text(proposed[0])
+            suggested[0] = outcome[0] = ""
             check()
             ask()
         command.connect("changed", show_action)
