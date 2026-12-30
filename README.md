@@ -32,6 +32,7 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 - **Labels.** A broken chain marks models labelled as uncensored, a magnifying glass with a cut chain those labelled as abliterated.
 - **Live memory.** System RAM, and the memory of up to four graphics cards.
 - **Update notices.** Give an engine its GitHub address and the app lists new commits.
+- **Tells you about its own updates.** Once a day it asks GitHub for a newer Tokenburner and shows a button to the download page.
 - **Updates with advice from your own model.** The model you are running compares the new commits with your local changes
   and launchers. Then you choose: pull only, pull and rebuild, or leave it. Nothing is sent to an online AI.
 
@@ -85,6 +86,15 @@ python3 tokenburner.py   # try it
 ```
 
 Or let your AI assistant do it: point it at this folder and ask it to follow [AGENTS.md](AGENTS.md).
+
+### Update Tokenburner
+
+The app shows a button when a new release is out. It never updates itself. Close the app first; engines that run keep running.
+
+- From the zip: unzip the new one and copy its files over your Tokenburner folder.
+- From git: run `git pull` in the folder.
+
+Your settings are kept elsewhere, so they stay. Set `TOKENBURNER_NO_RELEASE_CHECK=1` to turn the check off.
 
 ## First steps
 

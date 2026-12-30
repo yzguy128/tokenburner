@@ -18,6 +18,7 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
 
+import app_release
 import engine_page
 import engine_process
 import engine_review
@@ -33,6 +34,7 @@ CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "t
 MODELS = Path(os.environ.get("TOKENBURNER_MODELS") or Path.home() / "models")
 POLL_SECONDS = 3
 UPDATE_SECONDS = 3600  # between looks at the engines' repositories
+RELEASE_SECONDS = 24 * 3600  # between looks for a new release of this app
 
 IMPORT_FILE = CONFIG / "launchers.json"
 CATEGORY_FILE = CONFIG / "engines.json"  # added engines, and which engine each launcher belongs to
@@ -495,6 +497,7 @@ headerbar {background:#202122; color:#edf0f1; border-bottom:1px solid #292e30;}
 .panel button.quiet:hover {background:#321c19; color:#ff9483;}
 .panel button.icon {padding:4px;}
 .panel button.icon:hover {background:#30383b;}
+.panel button.release {color:#ff995e; border-color:#74452b;}
 .commit {font-family:monospace; font-size:10.5px; font-weight:normal; color:#7f8a8f;}
 .panel scale.slots {padding:4px 6px;}
 .panel scale.slots trough {background:#303738; border:none; min-height:5px; border-radius:3px;}
@@ -674,12 +677,16 @@ class EngineApp(Gtk.Application):
         self.nav = box(True, 4)
         self.nav.set_vexpand(True)
         side.append(self.nav)
+        self.release = button("", lambda: self.open_page(app_release.PAGE), "release")
+        self.release.set_visible(False)
+        side.append(self.release)
         side.append(button("Add engine…", self.edit_engine))
         side.append(label("STORAGE", "eyebrow"))
         self.storage = Gtk.ProgressBar()
         side.append(self.storage)
         self.space = label("", "subtle metric")
         side.append(self.space)
+        side.append(label(f"Version {app_release.VERSION}", "subtle metric"))
         main = box(True, 17, 24)
         main.set_hexpand(True)
         self.panel.append(main)
@@ -738,6 +745,8 @@ class EngineApp(Gtk.Application):
         self.refresh(force=True)
         GLib.timeout_add_seconds(POLL_SECONDS, self.refresh)
         threading.Thread(target=self.watch_updates, daemon=True).start()
+        if not os.environ.get("TOKENBURNER_NO_RELEASE_CHECK"):
+            threading.Thread(target=self.watch_release, daemon=True).start()
         threading.Thread(target=self.watch_chats, daemon=True).start()
         threading.Thread(target=self.watch_pages, daemon=True).start()
         self.window.present()
@@ -781,6 +790,20 @@ class EngineApp(Gtk.Application):
         self.chats[key] = text
         if key in self.chats_labels and self.chats_labels[key].get_text() != text:
             self.chats_labels[key].set_text(text)
+        return False
+
+    def watch_release(self):
+        """Look for a new release of this app: at the start and once a day, or again after an hour without an answer."""
+        while True:
+            version = app_release.newer()
+            if version is not None:
+                GLib.idle_add(self.show_release, version)
+            time.sleep(UPDATE_SECONDS if version is None else RELEASE_SECONDS)
+
+    def show_release(self, version):
+        self.release.set_label(f"{APP_NAME} {version} is out")
+        self.release.set_tooltip_text(f"You have {app_release.VERSION}. Opens the download page in your browser.")
+        self.release.set_visible(bool(version))
         return False
 
     def watch_updates(self):
