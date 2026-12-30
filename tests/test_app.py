@@ -19,7 +19,7 @@ class AppTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         config = self.root / "config"
-        changes = patch.multiple(app, IMPORTS=set(), CATEGORIES={}, ASSIGNED={}, DESCRIBED={}, MODELS=self.root / "models",
+        changes = patch.multiple(app, IMPORTS=set(), CATEGORIES={}, ASSIGNED={}, DESCRIBED={}, VARIANTS={}, MODELS=self.root / "models",
                                  IMPORT_FILE=config / "launchers.json", CATEGORY_FILE=config / "engines.json",
                                  SLOTS_FILE=config / "slots.json", LOGO_DIR=config / "logos")
         changes.start()
@@ -39,6 +39,15 @@ class AppTests(unittest.TestCase):
         Path(key).write_text("server -sm layer -ts 1,1\n")
         self.assertEqual((app.profile(key), app.gpu_layout(key)), (("go", str(self.root)), (2, "Layer Split")))
         self.assertFalse((self.root / "ran").exists())
+
+    def test_same_model_gets_unique_names(self):
+        keys = [self.launcher("vllm serve org/Foo-7B-AWQ", name) for name in ("foo.sh", "foo-long-context.sh")]
+        other = self.launcher("vllm serve org/Bar-7B-AWQ", "bar-fast.sh")
+        app.name_variants()
+        self.assertEqual([app.profile(k)[0] for k in (*keys, other)], ["Foo 7B", "Foo 7B · long context", "Bar 7B"])
+        app.save_imports(app.IMPORTS - {keys[0]})
+        app.name_variants()
+        self.assertEqual(app.profile(keys[1])[0], "Foo 7B")
 
     def test_engine_lifecycle(self):
         key = self.launcher("vllm serve x")

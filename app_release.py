@@ -3,7 +3,7 @@ import json
 import re
 import urllib.request
 
-VERSION = "1.1"  # the release this copy is; its tag on GitHub is v1.1
+VERSION = "1.2"  # the release this copy is; its tag on GitHub is v1.2
 REPO = "yzguy128/tokenburner"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 PAGE = f"https://github.com/{REPO}/releases/latest"

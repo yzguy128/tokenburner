@@ -208,7 +208,7 @@ def launcher_port(path, models):
     try:
         if Path(path).stat().st_size > 1024 * 1024:
             return 0
-        for words in words_of(path, models, {}):
+        for words in words_of(path, models):
             docker = any(Path(word).name in ("docker", "podman") for word in words[:3])
             for index, word in enumerate(words):
                 flag, equals, value = word.partition("=")

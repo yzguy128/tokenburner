@@ -3,6 +3,8 @@ import json
 import re
 from pathlib import Path
 
+from engine_model import scripts_of
+
 
 UNKNOWN = (0, "Unknown")
 SINGLE = (1, "")
@@ -53,10 +55,6 @@ def script_layout(path: Path, models: Path, overrides=None):
             values[key] = value
         lines.append(line)
     text = "\n".join(lines)
-    if "launch-strata-profile.sh" in text or "serve_strata " in text:
-        config = re.search(r"\s([\w.-]+\.json)\b", text)
-        if config:
-            return config_layout(models / config[1])
     config = re.search(r"--config[= \t]+([^\s;()]+\.json)\b", text)
     if config:
         return config_layout(path.parent / config[1])
@@ -93,4 +91,24 @@ def script_layout(path: Path, models: Path, overrides=None):
         return max(2, (weights or devices or visible).count(",") + 1), "Row Split"
     if re.fullmatch(r"(?:[A-Za-z]+:?)?\d+", devices or visible) or values.get("LLAMA_TP") == "0":
         return SINGLE
+    return UNKNOWN
+
+
+def launcher_layout(path, models):
+    """GPU count and mode of a launcher, also when a script or an engine profile it hands over to sets them."""
+    try:
+        if Path(path).stat().st_size > 1024 * 1024:
+            return UNKNOWN
+        for script, given, lines in scripts_of(path, models):
+            found = script_layout(script, models, given)
+            if found[0]:
+                return found
+            for cwd, words in lines:
+                for word in words:
+                    if word.endswith(".json") and "$" not in word:
+                        found = next((f for f in (config_layout(Path(folder, word)) for folder in (cwd, script.parent, models)) if f[0]), UNKNOWN)
+                        if found[0]:
+                            return found
+    except (OSError, UnicodeError):
+        pass
     return UNKNOWN

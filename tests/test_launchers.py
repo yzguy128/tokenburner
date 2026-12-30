@@ -5,7 +5,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from engine_detect import detect_engine  # noqa: E402
-from engine_model import FREED, describe_model, freed_model, launcher_slots, split_name  # noqa: E402
+from engine_gpu import launcher_layout  # noqa: E402
+from engine_model import FREED, describe_model, freed_model, launcher_slots, program_folder, split_name  # noqa: E402
 
 
 class LauncherTests(unittest.TestCase):
@@ -95,6 +96,41 @@ class LauncherTests(unittest.TestCase):
                          'esac\nsrv -m "$F"'):
                 script.write_text(text + "\n")
                 self.assertIsNone(describe_model(script, models), text)
+
+    def test_scripts_that_hand_over(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for engine, program in (("Foo", "build/bin/llama-server"), ("Foo-new", "build/bin/llama-server"), ("Bar", "target/release/bar")):
+                file = root / engine / program
+                file.parent.mkdir(parents=True)
+                file.write_text("")
+                file.chmod(0o755)
+            for name in ("A-7B-Q8_0.gguf", "B-9B-Q4_K_M.gguf"):
+                (root / name).write_text("")
+            (root / "p.json").write_text(f'{{"exe": "{root}/Bar/target/release/bar", "gpu": [0, 1], '
+                                         f'"args": ["-m", "{root}/B-9B-Q4_K_M.gguf", "--tensor-parallel", "2"]}}')
+            here = 'D=$(cd -- "$(dirname -- "$0")" && pwd)\n'
+            (root / "engine.sh").write_text(here + 'cd "${REPO:-$D/Foo}"\nMODEL="${1:-$D/A-7B-Q8_0.gguf}"\n'
+                                            './build/bin/llama-server -m "$MODEL" --device "${GPUS:-ROCm0}" -sm "${SPLIT:-none}"\n')
+            (root / "all.sh").write_text(here + '"$D/Foo/build/bin/llama-server" "$@"\n')
+            (root / "profile.sh").write_text(here + 'config="$D/$2"\npython3 -m serve --config "$config"\n')
+            script = root / "go.sh"
+            for text, model, layout, folder in (
+                    ('exec bash "$D/engine.sh"', "A 7B", (1, ""), "Foo"),
+                    ('export REPO="$D/Foo-new"\nexec bash "$D/engine.sh" "$D/B-9B-Q4_K_M.gguf"', "B 9B", (1, ""), "Foo-new"),
+                    ('GPUS=ROCm0,ROCm1 SPLIT=layer bash "$D/engine.sh"', "A 7B", (2, "Layer Split"), "Foo"),
+                    ('exec "$D/all.sh" -m "$D/B-9B-Q4_K_M.gguf" -sm tensor -ts 1,1', "B 9B", (2, "Tensor Parallel"), "Foo"),
+                    ('exec bash "$D/profile.sh" x p.json', "B 9B", (2, "Tensor Parallel"), "Bar")):
+                script.write_text(here + text + "\n")
+                self.assertEqual((describe_model(script, root / "none")[0], launcher_layout(script, root / "none"),
+                                  program_folder(script, root / "none")), (model, layout, root / folder), text)
+            (root / "engine.sh").write_text("server --gpu 0,1 --gpu-mode tp\n")  # a change further down is noticed at once
+            script.write_text(here + 'bash "$D/engine.sh"\n')
+            self.assertEqual(launcher_layout(script, root)[0], 2)
+            (root / "engine.sh").write_text("server --gpu 0\n")
+            self.assertEqual(launcher_layout(script, root)[0], 1)
+            script.write_text('bash "$0"\nbash ./go.sh\n')  # calls itself
+            self.assertIsNone(program_folder(script, root))
 
     def test_slots(self):
         with tempfile.TemporaryDirectory() as d:

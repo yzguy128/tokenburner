@@ -23,9 +23,10 @@ import engine_page
 import engine_process
 import engine_review
 import engine_update
-from engine_detect import detect_engine
-from engine_gpu import script_layout
-from engine_model import describe_model, freed_model, launcher_files, launcher_slots
+from engine_detect import detect_engine, match_path
+from engine_gpu import launcher_layout
+from engine_model import describe_model, freed_model, launcher_files, launcher_slots, program_folder, scripts_of
+from engine_names import tell_apart
 
 APP_NAME = "Tokenburner"
 APP_ID = "io.github.tokenburner"
@@ -57,6 +58,7 @@ CATEGORIES = {}  # name -> {"logo": file name in LOGO_DIR or "", "match": [lower
                  # "monitor": address of a web page or ""}
 ASSIGNED = {}    # launcher -> category
 DESCRIBED = {}   # launcher -> what refresh() last read from it
+VARIANTS = {}    # launcher -> words that tell it from others on its page with the same model
 
 
 def load_imports():
@@ -137,7 +139,9 @@ def update_sources():
 
 def detected_family(path):
     """Category the script's own commands point to, or Other."""
-    return detect_engine(path, {name: item["match"] for name, item in CATEGORIES.items()}, {}, MODELS) or OTHER
+    terms = {name: item["match"] for name, item in CATEGORIES.items()}
+    folder = program_folder(path, MODELS)  # the surest sign: the program itself
+    return folder and match_path(str(folder), terms) or detect_engine(path, terms, {}, MODELS) or OTHER
 
 
 def save_logo(source):
@@ -217,6 +221,15 @@ def script_text(key):
         return ""
 
 
+def code_of(key):
+    """The text of a launcher and the scripts it hands over to, without comments."""
+    try:
+        scripts = dict.fromkeys(str(script) for script, _, _ in scripts_of(key, MODELS)) if script_text(key) else ()
+    except (OSError, UnicodeError):
+        scripts = (key,)
+    return re.sub(r"(^|\s)#.*", "", "\n".join(map(script_text, scripts)), flags=re.M)
+
+
 def engine_folder(key):
     """The engine folder a launcher names itself, read from common ways to write one. The script is not run."""
     path, text = Path(key), script_text(key)
@@ -233,7 +246,7 @@ def engine_folder(key):
     match = re.search(r'^\s*(?:exec\s+)?["\']?(/[^\n"\']+?)/(?:build/bin/llama-server|'
                       r'target/release/pyroclast|build[^/\s]*/strata|strata|llama-server|pyroclast)'
                       r'(?=["\'\s]|$)', text, re.M)
-    return Path(match[1]) if match else None
+    return Path(match[1]) if match else program_folder(key, MODELS)
 
 
 def is_pyroclast(key):
@@ -244,7 +257,7 @@ def is_pyroclast(key):
 
 def takes_slots(key):
     """Whether the script passes the chosen number of slots on to the engine."""
-    code = re.sub(r"(^|\s)#.*", "", script_text(key), flags=re.M)
+    code = code_of(key)
     return any(re.search(r"\$\{?" + name + r"\b", code) for name in SLOT_SETTINGS)
 
 
@@ -263,7 +276,18 @@ def load_slots():
 
 def profile(key):
     title, details = DESCRIBED.get(key) or imported_model(key) or (Path(key).stem, "")
-    return title, details or str(Path(key).parent)
+    return title + (f" · {VARIANTS[key]}" if VARIANTS.get(key) else ""), details or str(Path(key).parent)
+
+
+def name_variants():
+    """Give launchers that would look the same in the list a few words that tell them apart."""
+    VARIANTS.clear()
+    alike = {}
+    for key in IMPORTS:
+        alike.setdefault((family(key), *profile(key)), []).append(key)
+    for (engine, *texts), keys in alike.items():
+        if len(keys) > 1:
+            VARIANTS.update(tell_apart({key: engine_folder(key) for key in keys}, " ".join((engine, *texts))))
 
 
 def imported_model(key):
@@ -394,7 +418,7 @@ def chats_text(found):
 
 def gpu_layout(key):
     """GPU count and distribution mode a launcher asks for."""
-    return script_layout(Path(key), MODELS)
+    return launcher_layout(key, MODELS)
 
 
 GPU_MAKERS = {"nvidia": ("0x10de", r"cuda|nvidia"), "amd": ("0x1002", r"\brocm|\bhip_|\brocr_|\bhsa_")}  # PCI number, words in scripts
@@ -415,7 +439,7 @@ def gpu_makers(drm=Path("/sys/class/drm")):
 def gpu_maker(key, makers):
     """Whose cards a launcher uses, by the CUDA or ROCm in its script. Vulkan runs on both, so then the computer's
     own card decides, as it does for a script that names nothing or several. "" if nothing tells."""
-    code = re.sub(r"(^|\s)#.*", "", script_text(key), flags=re.M)
+    code = code_of(key)
     named = [name for name, (_, words) in GPU_MAKERS.items() if re.search(words, code, re.I)]
     if len(named) == 1:
         return named[0]
@@ -1099,7 +1123,8 @@ class EngineApp(Gtk.Application):
         self.served = serving
         DESCRIBED.clear()
         DESCRIBED.update((key, imported_model(key)) for key in IMPORTS)
-        layouts = tuple((key, gpu_layout(key), available(key), family(key), DESCRIBED[key]) for key in sorted(IMPORTS))
+        name_variants()
+        layouts = tuple((key, gpu_layout(key), available(key), family(key), profile(key)) for key in sorted(IMPORTS))
         state = ([(key, item.pid, item.port) for key, item in running.items()], self.pending, layouts)
         if not force and state == self.state:
             return True

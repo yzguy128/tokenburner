@@ -2,6 +2,7 @@
 import os
 import json
 import re
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -117,12 +118,41 @@ def own_drafter(model):
         return ""
 
 
-def words_of(path, models, env, depth=0):
-    """Command lines of a script and the scripts and profiles it hands over to."""
+READ = {}  # (script, models) -> when it was read, the scripts as they were then, and what scripts_of() found
+
+
+def scripts_of(path, models):
+    """What read_scripts() finds. Asked for the same launcher many times in a row, so it is kept for a few seconds."""
+    def stamps(files):
+        return [(file, file.stat().st_mtime_ns, file.stat().st_size) for file in files]
+    key = str(path), str(models)
+    now = time.monotonic()
+    if kept := READ.get(key):  # other threads ask too
+        read, files, found = kept
+        try:
+            if now - read < 10 and stamps(file for file, *_ in files) == files:
+                return found
+        except OSError:
+            pass
+    before = stamps([Path(path)])
+    found = list(read_scripts(path, models))
+    if len(READ) >= 256:
+        READ.clear()
+    READ[key] = now, before + stamps(dict.fromkeys(script for script, _, _ in found[1:])), found
+    return found
+
+
+def read_scripts(path, models, env=None, args=(), depth=0):
+    """(script, variables it is given, [(folder, command line)]) for a script and those it hands over to.
+
+    args are what the script is called with. An engine profile (JSON) that a command names adds its arguments as a line.
+    """
     path, exported, cwd = Path(path), set(), Path(path).parent
-    nested = []
-    for words in commands(path, env, exported):
-        yield words
+    given = {**(env or {}), **{str(n): arg for n, arg in enumerate(args, 1) if "$" not in arg}}
+    values, lines, nested = dict(given), [], []
+    for words in commands(path, values, exported):
+        words = [w for word in words for w in (args if word in ("$@", "$*") else [word])]
+        lines.append((cwd, words))
         rest = list(words)
         while rest and (rest[0] in WRAPPERS or rest[0].startswith("-") or re.match(r"\w+=", rest[0])):
             rest.pop(0)
@@ -131,20 +161,50 @@ def words_of(path, models, env, depth=0):
         for index, word in enumerate(rest):
             if word.endswith(".json"):
                 config = load_config(word, (cwd, path.parent, models))
-                args = config.get("args")
-                if isinstance(args, list):
-                    yield [str(a) for a in args]
+                if isinstance(config.get("args"), list):
+                    lines.append((cwd, [str(a) for a in config["args"]]))
                     vision = config.get("vision")
                     if isinstance(vision, dict) and vision.get("mmproj"):
-                        yield ["--mmproj", str(vision["mmproj"])]
+                        lines.append((cwd, ["--mmproj", str(vision["mmproj"])]))
             script = Path(os.path.normpath(cwd / word))
             if word.endswith(".sh") and (not index or rest[index - 1] == "--") and depth < 3 \
                     and script != path and script.is_file() and script.stat().st_size < 1024 * 1024:
-                passed = {k: env[k] for k in exported if k in env}
+                passed = {k: values[k] for k in exported if k in values}
                 passed.update(w.split("=", 1) for w in words[:len(words) - len(rest)] if re.match(r"\w+=", w))
-                nested.append((script, passed))
-    for script, passed in nested:
-        yield from words_of(script, models, passed, depth + 1)
+                nested.append((script, passed, rest[index + 1:]))
+    yield path, given, lines
+    for script, passed, arguments in nested:
+        yield from read_scripts(script, models, passed, arguments, depth + 1)
+
+
+def words_of(path, models):
+    """Command lines of a script and the scripts and profiles it hands over to."""
+    for _, _, lines in scripts_of(path, models):
+        for _, words in lines:
+            yield words
+
+
+BUILT = re.compile(r"(/.+?)/(?:target/(?:release|debug)|build[^/]*(?:/bin)?(?:/Release)?)/[^/]+")
+
+
+def program_folder(path, models):
+    """The folder of the engine whose built program a launcher starts, also through other scripts and profiles, or None."""
+    try:
+        if Path(path).stat().st_size > 1024 * 1024:
+            return None
+        for script, _, lines in scripts_of(path, models):
+            for cwd, words in lines:
+                for word in words:
+                    if word.endswith(".json"):
+                        word = load_config(word, (cwd, script.parent, models)).get("exe", "")
+                    if "/" not in word or "$" in word:
+                        continue
+                    program = os.path.normpath(cwd / word)
+                    if (found := BUILT.fullmatch(program)) and os.path.isfile(program) and os.access(program, os.X_OK):
+                        return Path(found[1])
+    except (OSError, UnicodeError):
+        pass
+    return None
 
 
 SLOT_FLAGS = "--parallel", "-np", "--n-parallel", "--slots", "--max-num-seqs", "--max-running-requests"
@@ -157,7 +217,7 @@ def launcher_slots(path, models):
     try:
         if Path(path).stat().st_size > 1024 * 1024:
             return 0
-        for words in words_of(path, models, {}):
+        for words in words_of(path, models):
             if any(Path(word).name in NOT_ENGINES for word in words[:3]):
                 continue
             for index, word in enumerate(words):
@@ -249,7 +309,7 @@ def launcher_flags(path, models, profiles):
     try:
         if Path(path).stat().st_size > 1024 * 1024:
             return None
-        for words in words_of(path, models, {}):
+        for words in words_of(path, models):
             for index, word in enumerate(words):
                 follows = words[index + 1] if index + 1 < len(words) else ""
                 if Path(word).name == "run-engine.sh" and follows in profiles:

@@ -117,6 +117,7 @@ have them choose **Copy instructions** there and follow that text. In any case:
 | `tokenburner.py` | The window, settings, and memory bars |
 | `engine_process.py` | Finds and stops running engines, reads ports, picks a terminal |
 | `engine_detect.py`, `engine_model.py`, `engine_gpu.py` | Read the engine, model and GPU layout from a launcher's text |
+| `engine_names.py` | Adds words that tell launchers of the same model apart |
 | `app_release.py` | The app's version, and the look for a newer release. Raise `VERSION` before tagging a release |
 | `engine_update.py` | Looks for new commits on GitHub, and updates a clone |
 | `engine_page.py` | Finds out if a web page answers |
