@@ -2486,10 +2486,12 @@ class EngineApp(Gtk.Application):
             clear(needs)
             found = engine_build.tools(plan, backend(), folder.get_text().strip() or "/")
             missing = [tool for tool in found if not tool.found]
-            for tool in found:
-                line = label(f"{'✓' if tool.found else '✗'}  {tool.label}" + (f"  ·  {tool.note}" if tool.note else "")
-                             + ("" if tool.found else "  ·  not enough" if tool.note else "  ·  missing"), "" if tool.found else "accent")
-                needs.append(line)
+            there = label("✓  " + "  ·  ".join(f"{tool.label} ({tool.note})" if tool.note else tool.label for tool in found if tool.found))
+            there.set_wrap(True)
+            there.set_max_width_chars(70)
+            needs.append(there)
+            for tool in missing:
+                needs.append(label(f"✗  {tool.label}  ·  " + (f"{tool.note}, not enough" if tool.note else "missing"), "accent"))
             install, pages = engine_build.how_to_install(missing)
             if install:
                 line = box(gap=8)
