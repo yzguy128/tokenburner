@@ -852,7 +852,8 @@ class EngineApp(Gtk.Application):
         side.append(wordmark(58))
         self.top = box(True)  # the page Favorites, once there are any
         side.append(self.top)
-        side.append(label("LOCAL ENGINES", "eyebrow"))
+        self.engines_title = label("LOCAL ENGINES", "eyebrow")
+        side.append(self.engines_title)
         self.nav = box(True, 4)
         engines = Gtk.ScrolledWindow(vexpand=True, min_content_height=120)
         engines.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -1840,6 +1841,7 @@ class EngineApp(Gtk.Application):
             self.selected = next(iter(sorted(groups, key=group_order)), None)
         for area in self.top, self.nav, self.head, self.news, self.rows:
             clear(area)
+        self.engines_title.set_text(f"LOCAL ENGINES ({len(groups)})")
         self.stars = {}
         self.chosen = None
         if starred:
