@@ -29,11 +29,12 @@ class Running:
 def process_table():
     """{pid: (parent, start time)} of the live processes; together, pid and start time are unique."""
     found = {}
-    for stat in Path("/proc").glob("[0-9]*/stat"):
+    for pid in filter(str.isdecimal, os.listdir("/proc")):
         try:  # <pid> (<name, with spaces>) <state> <parent> ...
-            fields = stat.read_text().rsplit(")", 1)[1].split()
-            if fields[0] not in "ZX":
-                found[int(stat.parent.name)] = int(fields[1]), int(fields[19])
+            with open(f"/proc/{pid}/stat", "rb") as stat:
+                fields = stat.read().rsplit(b")", 1)[1].split()
+            if fields[0] not in b"ZX":
+                found[int(pid)] = int(fields[1]), int(fields[19])
         except (OSError, ValueError, IndexError):
             continue  # it ended meanwhile
     return found
@@ -119,6 +120,26 @@ def marked(pid):
     return None
 
 
+MARKS = {}  # (pid, start time) -> marked()
+SETTLED = 60  # seconds after which a process no longer becomes another program
+
+
+def marks(table):
+    """{pid: launcher} of the marked processes. What an old process has in its environment is read once."""
+    now = time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK")
+    kept, found = MARKS.copy(), {}
+    for pid, (_, start) in table.items():
+        launcher = kept[pid, start] if (pid, start) in kept else marked(pid)
+        if now - start > SETTLED * os.sysconf("SC_CLK_TCK"):
+            MARKS[pid, start] = launcher
+        if launcher:
+            found[pid] = launcher
+    for key in kept:
+        if table.get(key[0], (0, None))[1] != key[1]:
+            MARKS.pop(key, None)
+    return found
+
+
 def scripts(pid):
     """Absolute paths of the .sh files in a process's command line."""
     try:
@@ -133,9 +154,8 @@ def running(launchers, ports=None):
     """[Running] of these launchers. ports: {launcher: the port its script names}, to tell the server from its helpers."""
     ports, table, open_ports = ports or {}, process_table(), listeners()
     members, own = {}, os.getpid()
-    for pid in table:
-        launcher = marked(pid) if pid != own else None
-        if launcher in launchers:
+    for pid, launcher in marks(table).items():
+        if launcher in launchers and pid != own:
             members.setdefault(launcher, []).append(pid)
     # Started by hand in a terminal: a listening program below bash with the launcher's name.
     known, paths = {pid for pids in members.values() for pid in pids}, {os.path.realpath(p): p for p in launchers}

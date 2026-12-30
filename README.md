@@ -21,6 +21,9 @@ Tokenburner puts all of that in one window. You keep your own engines and script
   launcher script, without running it.
 - **Favorites.** Click the star next to a model. Your favorites of all engines get a page of their own, which opens first,
   so the model you use most is one click away.
+- **Default model.** Choose the model you use every day. When another one is running and nobody uses it for 30 minutes, or the time you set,
+  the app starts your default model again. **Stay** keeps the other one on. It is off until you choose a model.
+- **Light.** About 40 MB of memory, no graphics memory, and under 2% of one processor core while an engine runs.
 - **Sorted for you.** Import a launcher on an engine's page. If the script starts another engine in your list, the app
   tells you and puts it there instead.
 - **Start, stop and switch.** Switch stops the running engine, waits until it is gone, and starts the next one.
@@ -65,8 +68,8 @@ Tokenburner puts all of that in one window. You keep your own engines and script
   the same content is pointed out, and a folder can belong to only one engine.
 - **A running launcher cannot be removed** from the list.
 - **Port check.** Start is refused when the script's port is taken, and the app names the program that has it.
-- **A warning before you cut off a chat.** Stop and Switch tell you when the engine is answering someone right now. This works with
-  Pyroclast for now.
+- **A warning before you cut off a chat.** Stop and Switch tell you when the engine is answering someone right now. The running
+  engine's card also says when an answer has not moved on for 5 minutes. Both work with Pyroclast, llama.cpp and vLLM.
 - **Stop only ends its own.** Only processes that belong to the chosen launcher are ended.
 - **Updates keep what is yours.** Launchers are copied first, and local changes and commits are kept. If they conflict
   with the update, everything is put back as it was. The model only gives advice; it cannot run anything.
@@ -182,10 +185,13 @@ More slots need more graphics memory or leave less context for each chat, depend
   Use **Copy instructions** to hand the job to a coding assistant instead.
 - Copies of launchers and programs from before an update are in `~/.local/share/tokenburner/backups`.
 - Docker: use `docker run` without `-d`. A detached container belongs to the Docker service, so the app cannot follow or stop it.
+- The return to the default model works while the app is open. It needs an engine that tells how many chats it answers: Pyroclast (`/stats`),
+  llama.cpp (`/slots`, on unless you use `--no-slots`) or vLLM (`/metrics`). Other engines are left alone. If the default model fails to start,
+  the app does not try again.
+- The processor draws the window, which saves memory. Set `GSK_RENDERER=ngl` to use the graphics card instead.
 - Engines started with `sudo` belong to another user and are not followed.
 - Settings are in `~/.config/tokenburner`. Set `TOKENBURNER_MODELS` if your models are not in `~/models`.
-- [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast) gets some extras: the number of busy slots, a warning
-  before you stop it in the middle of a chat, and a button for its own dashboard.
+- [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast) gets an extra: a button for its own dashboard.
 
 ## What has been tested
 

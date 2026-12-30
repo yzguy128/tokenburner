@@ -9,10 +9,14 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
 from pathlib import Path
 
 import gi
+
+# The processor draws: this window hardly moves, and a graphics driver takes more memory than everything else in the app.
+OWN_DRAWING = "GSK_RENDERER" not in os.environ
+if OWN_DRAWING:
+    os.environ["GSK_RENDERER"] = "cairo"
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
@@ -20,6 +24,7 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
 
 import app_release
+import engine_load
 import engine_page
 import engine_process
 import engine_review
@@ -35,6 +40,7 @@ APP_DIR = Path(__file__).resolve().parent
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "tokenburner"
 MODELS = Path(os.environ.get("TOKENBURNER_MODELS") or Path.home() / "models")
 POLL_SECONDS = 3
+READ_SECONDS = 60  # between readings of launchers and engine folders in which no change was seen
 UPDATE_SECONDS = 3600  # between looks at the engines' repositories
 RELEASE_SECONDS = 24 * 3600  # between looks for a new release of this app
 
@@ -49,6 +55,9 @@ SLOT_SETTINGS = "TOKENBURNER_SLOTS", "PYROCLAST_SLOTS"  # what a script may use 
 LOGO_DIR = CONFIG / "logos"
 ENGINE_ICONS = APP_DIR / "icons/engines"  # to choose from, for engines without a logo of their own
 OTHER = "Other"
+FALLBACK_FILE = CONFIG / "default-model.json"  # the launcher to go back to when another one is idle
+MINUTES = 1, 24 * 60  # of idle time that can be chosen
+STUCK = 300  # seconds in which an answer did not get on before the app says so
 FAVORITES = ""  # the page of the launchers with a star; no engine can have this name
 # $1 folder, $2 command, $3 Python, $4 engine_update.py, $5 engine
 REBUILD = '''cd -- "$1" || exit 1
@@ -235,13 +244,17 @@ def script_text(key):
         return ""
 
 
+def launcher_scripts(key):
+    """The paths of a launcher and the scripts it hands over to."""
+    try:
+        return tuple(dict.fromkeys(str(script) for script, _, _ in scripts_of(key, MODELS))) if script_text(key) else ()
+    except (OSError, UnicodeError):
+        return (key,)
+
+
 def code_of(key):
     """The text of a launcher and the scripts it hands over to, without comments."""
-    try:
-        scripts = dict.fromkeys(str(script) for script, _, _ in scripts_of(key, MODELS)) if script_text(key) else ()
-    except (OSError, UnicodeError):
-        scripts = (key,)
-    return re.sub(r"(^|\s)#.*", "", "\n".join(map(script_text, scripts)), flags=re.M)
+    return re.sub(r"(^|\s)#.*", "", "\n".join(map(script_text, launcher_scripts(key))), flags=re.M)
 
 
 def engine_folder(key):
@@ -463,24 +476,27 @@ def removal_text(keys, category=None):
     return "\n\n".join(lines)
 
 
-def chat_slots(port):
-    """(chats the running Pyroclast answers at once, how many it answers now, how many wait), or None if it does not say."""
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/stats", timeout=1) as answer:
-            stats = json.load(answer)
-        slots, active = stats["slots"], stats["active"]
-        busy = sum(a["state"] != "idle" for a in stats["agents"]) if slots > 1 else min(active, 1)
-        return slots, busy, max(0, active - busy)
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-
-
-def chats_text(found):
-    if not found:
+def chats_text(load):
+    if not load:
         return ""
-    slots, busy, waiting = found
-    return (f"{slots} slot{'s' if slots > 1 else ''} · {busy} busy"
-            + (f" · {waiting} waiting" if waiting else ""))
+    return ((f"{slots_text(load.slots)} · " if load.slots else "") + f"{load.busy} busy"
+            + (f" · {load.waiting} waiting" if load.waiting else ""))
+
+
+def load_fallback():
+    """(launcher to go back to or "", minutes without a chat before that). A damaged file only turns it off."""
+    try:
+        saved = json.loads(FALLBACK_FILE.read_text())
+        key, minutes = saved["launcher"], saved["minutes"]
+        if isinstance(key, str) and type(minutes) is int and MINUTES[0] <= minutes <= MINUTES[1]:
+            return key, minutes
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return "", 30
+
+
+def save_fallback(key, minutes):
+    write_json(FALLBACK_FILE, {"launcher": key, "minutes": minutes})
 
 
 def gpu_layout(key):
@@ -568,6 +584,15 @@ def launcher_tooltip(key):
             f"Port: {port or 'known once it runs'}")
 
 
+def stamp(path):
+    """Changes when a file does."""
+    try:
+        found = os.stat(path)
+        return found.st_mtime_ns, found.st_size
+    except OSError:
+        return None
+
+
 def available(key):
     return Path(key).is_file() and os.access(key, os.R_OK)
 
@@ -599,6 +624,7 @@ headerbar {background:#202122; color:#edf0f1; border-bottom:1px solid #292e30;}
 .panel button.rename {padding:2px; min-height:0; min-width:0; color:#6d787d;}
 .panel button.rename:hover {color:#edf0f1;}
 .panel entry.name {min-height:26px; padding:0 8px; font-weight:bold;}
+.panel button.small {padding:1px 6px; min-height:0; font-size:12px; color:#ff995e;}
 .panel button.star {padding:4px; margin:0 -6px; min-height:0; min-width:0; color:#7f8a8f;}
 .panel button.star:hover {background:#30383b; color:#edf0f1;}
 .panel button.starred, .panel button.starred:hover {color:#ff995e;}
@@ -767,7 +793,11 @@ class EngineApp(Gtk.Application):
         self.stars = {}  # launcher -> its star button on this page
         self.undoable = {}  # engine -> its last update, while that can be undone
         self.again = False  # start the app again once it has ended
-        self.chats = {}  # launcher -> chats_text()
+        self.watches = {}  # (launcher, PID) -> engine_load.Watch of a running engine with an open port
+        self.fallback = load_fallback()
+        self.stay = set()  # (launcher, PID) that the user keeps although it is idle
+        self.return_lines = {}  # launcher -> the line about going back to the default model
+        self.read = 0, None, None, None  # when the launchers were read, their files, the stamps of these, what was found
         self.chats_labels = {}
         self.versions = {}  # engine folder -> engine_versions()
         self.updates = {}  # engine -> new commits
@@ -802,6 +832,8 @@ class EngineApp(Gtk.Application):
         self.release.set_visible(False)
         side.append(self.release)
         side.append(button("Add engine…", self.edit_engine))
+        self.default = button("Default model…", self.choose_fallback, "quiet")
+        side.append(self.default)
         side.append(label("STORAGE", "eyebrow"))
         self.storage = Gtk.ProgressBar()
         side.append(self.storage)
@@ -871,6 +903,8 @@ class EngineApp(Gtk.Application):
         threading.Thread(target=self.watch_chats, daemon=True).start()
         threading.Thread(target=self.watch_pages, daemon=True).start()
         self.window.present()
+        if OWN_DRAWING:  # GTK has read it; engines and dashboards started from here choose for themselves
+            os.environ.pop("GSK_RENDERER", None)
 
     def watch_pages(self):
         """Look for the web pages of running engines: often at first, then once a minute, and no more once one is there."""
@@ -900,18 +934,141 @@ class EngineApp(Gtk.Application):
         return False
 
     def watch_chats(self):
-        """Ask a running Pyroclast every second how many chats it answers."""
+        """Ask the running engines how many chats they answer."""
         while True:
             for key, item in self.running.copy().items():
-                if item.port and is_pyroclast(key):
-                    GLib.idle_add(self.show_chats, key, chats_text(chat_slots(item.port)))
-            time.sleep(1)
+                if not item.port:
+                    continue
+                watch = self.watches.get((key, item.pid))
+                if not watch or watch.port != item.port:
+                    watch = self.watches[key, item.pid] = engine_load.Watch(item.port)
+                watch.look()
+            for known in [known for known in self.watches if known[1] not in {item.pid for item in self.running.values()}]:
+                self.watches.pop(known, None)
+            GLib.idle_add(self.show_chats)
+            time.sleep(2)
 
-    def show_chats(self, key, text):
-        self.chats[key] = text
-        if key in self.chats_labels and self.chats_labels[key].get_text() != text:
-            self.chats_labels[key].set_text(text)
+    def chats_now(self, key, item):
+        watch = self.watches.get((key, item.pid))
+        return chats_text(watch.load) if watch and item.port else ""
+
+    def show_chats(self):
+        for key, item in self.running.items():
+            if key in self.chats_labels:
+                for field, text in (self.chats_labels[key], self.chats_now(key, item)), (self.return_lines[key], self.return_text(key, item)):
+                    if field.get_text() != text:
+                        field.set_text(text)
+                        field.set_visible(bool(text))
+        self.return_to_default()
         return False
+
+    def default_waits(self):
+        """Whether another model runs in the place of the default model."""
+        key = self.fallback[0]
+        return bool(key in IMPORTS and self.running and key not in self.running and available(key))
+
+    def return_text(self, key, item):
+        """What the card of a running engine says about a chat that hangs, or about going back to the default model."""
+        watch = self.watches.get((key, item.pid))
+        if not watch:
+            return ""
+        if (stuck := watch.stuck()) >= STUCK:
+            return f"⚠ An answer has not moved on for {stuck / 60:.0f} minutes. The engine may hang."
+        if not self.default_waits():
+            return ""
+        name, minutes = profile(self.fallback[0])[0], self.fallback[1]
+        if (key, item.pid) in self.stay:
+            return f"Stays on. No return to {name}."
+        if not watch.page:
+            return f"No return to {name}: this engine does not tell when it is idle." if watch.tries > 3 else ""
+        left = minutes * 60 - watch.idle()
+        return f"Returns to {name} " + (f"in {max(1, round(left / 60))} min" if watch.idle() else f"after {minutes} min without a chat")
+
+    def idle_enough(self, known):
+        """Whether these running engines all tell that nobody has used them for the chosen time."""
+        watches = [self.watches.get(entry) for entry in known]
+        return all(watch and entry not in self.stay and watch.idle() >= self.fallback[1] * 60 for entry, watch in zip(known, watches))
+
+    def return_to_default(self):
+        """Stop what is idle and start the default model again. Never while the user is in the middle of something."""
+        if self.busy or self.pending[0] or self.editing or not self.default_waits() \
+                or any(isinstance(w, Gtk.Dialog) and w.get_visible() for w in Gtk.Window.list_toplevels()):
+            return
+        target, known = self.fallback[0], [(key, item.pid) for key, item in self.running.items()]
+        if not self.idle_enough(known):
+            return
+
+        def job():
+            for entry in known:  # once more, right before
+                watch = self.watches.get(entry)
+                if not watch or not watch.look():
+                    return False
+            if not self.idle_enough(known):
+                return False
+            for key, _ in known:
+                if left := engine_process.stop(key):
+                    raise RuntimeError(f"{profile(key)[0]} did not stop completely (PID {', '.join(map(str, left))}). Check its terminal.")
+            return True
+
+        def done(stopped):
+            if stopped:
+                self.launch(target)
+        self.work(f"Nobody used the model for {self.fallback[1]} minutes. Returning to {profile(target)[0]}…", job, done)
+
+    def keep_running(self, key, item):
+        """Leave an idle model on until it is stopped, or take that back."""
+        self.stay ^= {(key, item.pid)}
+        self.refresh(force=True)
+
+    def choose_fallback(self):
+        """The window for the default model."""
+        dialog, content, error = self.form("Default model", "Save")
+        about = label("When another model is running and nobody uses it for a while, the app stops it and starts this one again. "
+                      f"It works while {APP_NAME} is open, and with engines that tell when they are idle: Pyroclast, llama.cpp and vLLM.", "subtle")
+        about.set_wrap(True)
+        about.set_max_width_chars(56)
+        content.append(about)
+        keys = sorted(IMPORTS, key=lambda key: (key not in STARRED, group_order(family(key)), profile(key)))
+        picker = Gtk.DropDown.new_from_strings(["Off", *("  ·  ".join((family(key), *profile(key))) for key in keys)])
+        picker.update_property([Gtk.AccessibleProperty.LABEL], ["Default model"])
+        if self.fallback[0] in keys:
+            picker.set_selected(keys.index(self.fallback[0]) + 1)
+        content.append(picker)
+        line = box(gap=10)
+        line.append(label("Return after"))
+        minutes = Gtk.SpinButton.new_with_range(*MINUTES, 5)
+        minutes.set_value(self.fallback[1])
+        minutes.update_property([Gtk.AccessibleProperty.LABEL], ["Minutes without a chat"])
+        line.append(minutes)
+        line.append(label("minutes without a chat"))
+        content.append(line)
+        picker.connect("notify::selected", lambda *_: line.set_sensitive(picker.get_selected() > 0))
+        line.set_sensitive(picker.get_selected() > 0)
+        content.append(error)
+
+        def response(_, result):
+            if result == Gtk.ResponseType.OK:
+                minutes.update()
+                chosen = keys[picker.get_selected() - 1] if picker.get_selected() else "", minutes.get_value_as_int()
+                try:
+                    save_fallback(*chosen)
+                except OSError as exc:
+                    error.set_text(str(exc))
+                    return
+                self.fallback = chosen
+                self.show_fallback()
+                self.refresh(force=True)
+            dialog.destroy()
+        dialog.connect("response", response)
+        dialog.present()
+
+    def show_fallback(self):
+        key, minutes = self.fallback
+        on = key in IMPORTS
+        self.default.set_label(f"Default: {profile(key)[0]}" if on else "Default model…")
+        self.default.get_child().set_ellipsize(3)
+        self.default.set_tooltip_text(f"Returns to {describe(key)} after {minutes} minutes without a chat" if on else
+                                      "Choose a model the app goes back to when another one is idle")
 
     def watch_release(self):
         """Look for a new release of this app: at the start and once a day, or again after an hour without an answer."""
@@ -994,9 +1151,16 @@ class EngineApp(Gtk.Application):
 
     def watch_updates(self):
         """Ask the repositories once an hour; notice within seconds what was updated."""
-        asked = None
+        asked, read, seen, folders = None, 0, None, set()
         while True:
             look = asked is None or time.monotonic() - asked >= UPDATE_SECONDS
+            # Git writes these files with every commit, pull and checkout. Local edits do not show there, so look once a minute too.
+            now = (sorted(IMPORTS), json.dumps(CATEGORIES, sort_keys=True), stamp(engine_update.LAST),
+                   [stamp(folder / ".git" / name) for folder in sorted(folders) for name in ("HEAD", "logs/HEAD", "index")])
+            if not look and now == seen and time.monotonic() - read < READ_SECONDS:
+                time.sleep(5)
+                continue
+            seen, read = now, time.monotonic()
             if look:
                 asked = time.monotonic()
             found = {}
@@ -1325,8 +1489,9 @@ class EngineApp(Gtk.Application):
         lines = []
         for key in keys:
             item = self.running[key]
-            found = chat_slots(item.port) if item.port and is_pyroclast(key) else None
-            busy = found[1] + found[2] if found else 0
+            watch = self.watches.get((key, item.pid))
+            found = watch.look() if watch and watch.page else None
+            busy = found.busy + found.waiting if found else 0
             lines.append(f"{describe(key)}  (" + (f"port {item.port}, " if item.port else "") + f"PID {item.pid})"
                          + (f"\n⚠ It is answering {busy} chat{'s' if busy > 1 else ''} right now. Stopping cuts {'them' if busy > 1 else 'it'} off."
                             if busy else ""))
@@ -1347,13 +1512,27 @@ class EngineApp(Gtk.Application):
             value.set_text(f"{amount} / {total / 2**30:.1f} GiB")
         return True
 
+    def read_launchers(self, force=False):
+        """(ports, layouts) of the launchers. Read again after a change of a script, and once a minute for all else they name."""
+        when, files, stamps, found = self.read
+        if not force and found and time.monotonic() - when < READ_SECONDS and stamps == [stamp(file) for file in files]:
+            return found
+        ports = {key: engine_process.launcher_port(key, MODELS) for key in IMPORTS}
+        DESCRIBED.clear()
+        DESCRIBED.update((key, imported_model(key)) for key in IMPORTS)
+        name_variants()
+        layouts = tuple((key, gpu_layout(key), available(key), family(key), profile(key)) for key in sorted(IMPORTS))
+        files = list(dict.fromkeys(file for key in sorted(IMPORTS) for file in (key, *launcher_scripts(key))))
+        self.read = time.monotonic(), files, [stamp(file) for file in files], (ports, layouts)
+        return ports, layouts
+
     def refresh(self, force=False):
         disk = shutil.disk_usage(MODELS if MODELS.is_dir() else Path.home())
         self.storage.set_fraction(disk.used / disk.total)
         self.space.set_text(f"{disk.free / 2**30:,.0f} GiB free")
         if self.busy:
             return True
-        ports = {key: engine_process.launcher_port(key, MODELS) for key in IMPORTS}
+        ports, layouts = self.read_launchers(force)
         running = {item.launcher: item for item in engine_process.running(IMPORTS, ports)}
         if self.pending[0] and (self.pending[0] in running or time.monotonic() > self.pending[1]):
             if self.pending[0] not in running:
@@ -1366,10 +1545,6 @@ class EngineApp(Gtk.Application):
             if running[key].port and self.undoable.get(family(key), {}).get("test"):
                 self.test_update(key, running[key].port)
         self.served = serving
-        DESCRIBED.clear()
-        DESCRIBED.update((key, imported_model(key)) for key in IMPORTS)
-        name_variants()
-        layouts = tuple((key, gpu_layout(key), available(key), family(key), profile(key)) for key in sorted(IMPORTS))
         state = ([(key, item.pid, item.port) for key, item in running.items()], self.pending, layouts)
         if not force and state == self.state:
             return True
@@ -1379,7 +1554,7 @@ class EngineApp(Gtk.Application):
         if self.selected is None and running:
             self.selected = family(next(iter(running)))
         clear(self.server)
-        self.chats_labels = {}
+        self.chats_labels, self.return_lines = {}, {}
         (self.server.add_css_class if running else self.server.remove_css_class)("live")
         for key, item in running.items():
             self.server.append(self.running_row(key, item))
@@ -1405,11 +1580,25 @@ class EngineApp(Gtk.Application):
         active = box(gap=12)
         active.append(label("● Serving" if item.port else "● No open port any more" if key in self.served else
                             "● Loading, no open port yet", "accent metric"))
-        self.chats_labels[key] = label(self.chats.get(key, "") if item.port else "", "metric")
+        self.chats_labels[key] = label(self.chats_now(key, item), "metric")
         self.chats_labels[key].set_tooltip_text("Slots: how many chats this engine can answer at once, and how many it is answering now")
         active.append(self.chats_labels[key])
-        active.append(label((f"localhost:{item.port}   ·   " if item.port else "") + f"PID {item.pid}", "subtle metric"))
+        where = label((f"localhost:{item.port}   ·   " if item.port else "") + f"PID {item.pid}", "subtle metric")
+        where.set_ellipsize(3)
+        active.append(where)
         info.append(active)
+        note = self.return_lines[key] = label(self.return_text(key, item), "subtle")
+        note.set_ellipsize(3)
+        note.set_visible(bool(note.get_text()))
+        line = box(gap=8)
+        line.append(note)
+        info.append(line)
+        if self.default_waits():
+            stays = (key, item.pid) in self.stay
+            keep = button("Allow return" if stays else "Stay", lambda: self.keep_running(key, item), "quiet small")
+            keep.set_tooltip_text("Let the default model come back when this one is idle" if stays else
+                                  "Keep this model on, also when nobody uses it")
+            line.append(keep)
         # Only what answered: many engines have no web page at all.
         pages = {"Open": engine_page.main_page(item.port), "Monitor": monitor_page(key, item.port)} if item.port else {}
         if pages.get("Monitor") == pages.get("Open"):
@@ -1447,6 +1636,7 @@ class EngineApp(Gtk.Application):
     def render(self):
         if self.editing:
             return  # would take the field away while the user types; edit_name() draws again after it
+        self.show_fallback()
         groups = {name: [] for name in CATEGORIES}
         for key in IMPORTS:
             groups.setdefault(family(key), []).append(key)

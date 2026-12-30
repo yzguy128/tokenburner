@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tokenburner as app  # noqa: E402
+from engine_load import Load  # noqa: E402
 from engine_process import MARK, Running  # noqa: E402
 
 PICTURE = '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><path d="M0 0h9v9z"/></svg>'
@@ -174,12 +175,97 @@ class AppTests(unittest.TestCase):
     def test_stopping_a_busy_engine_is_pointed_out(self):
         key = self.launcher("a", "a.sh")
         panel = SimpleNamespace(running={key: Running(key, 9, 8000, (9,))})
-        with patch.object(app, "is_pyroclast", return_value=True):
-            for found, told in (((4, 2, 1), "answering 3 chats right now"), ((4, 1, 0), "answering 1 chat right now"), ((4, 0, 0), ""), (None, "")):
-                with patch.object(app, "chat_slots", return_value=found):
-                    text = app.EngineApp.stopping_text(panel, [key])
-                self.assertIn(told, text)
-                self.assertEqual("⚠" in text, bool(told))
+        for found, told in ((Load(4, 2, 1, ""), "answering 3 chats right now"), (Load(4, 1, 0, ""), "answering 1 chat right now"),
+                            (Load(4, 0, 0, ""), ""), (None, "")):
+            panel.watches = {(key, 9): SimpleNamespace(page=True, look=lambda: found)}
+            text = app.EngineApp.stopping_text(panel, [key])
+            self.assertIn(told, text)
+            self.assertEqual("⚠" in text, bool(told))
+        panel.watches = {}
+        self.assertNotIn("⚠", app.EngineApp.stopping_text(panel, [key]))
+
+    def returning(self, idle, **other):
+        """The app with a default model while another one runs that nobody has used for idle seconds."""
+        default, now = self.launcher("a", "a.sh"), self.launcher("b", "b.sh")
+        app.IMPORTS.update((default, now))
+        self.addCleanup(app.IMPORTS.clear)
+        watch = SimpleNamespace(page=True, tries=0, look=Mock(return_value=True), idle=Mock(return_value=idle), stuck=lambda: 0)
+        panel = SimpleNamespace(**{**dict(running={now: Running(now, 9, 8000, (9,))}, watches={(now, 9): watch}, fallback=(default, 30), stay=set(),
+                                          busy=False, pending=("", 0), editing=None, launch=Mock(), work=lambda _, job, done: done(job())), **other})
+        for name in "default_waits", "idle_enough", "return_text":
+            setattr(panel, name, getattr(app.EngineApp, name).__get__(panel))
+        return panel, default, now, watch
+
+    def go_back(self, panel):
+        with patch.object(app.engine_process, "stop", return_value=[]) as stop, patch.object(app.Gtk.Window, "list_toplevels", return_value=[]):
+            app.EngineApp.return_to_default(panel)
+        return [call.args[0] for call in stop.call_args_list]
+
+    def test_returns_to_the_default_model_when_idle(self):
+        panel, default, now, _ = self.returning(1801)
+        self.assertEqual(self.go_back(panel), [now])
+        panel.launch.assert_called_once_with(default)
+
+    def test_stays_when_used_wanted_or_unknown(self):
+        cases = {"used lately": (1700, {}), "no default": (9999, {"fallback": ("", 30)}), "nothing runs": (9999, {"running": {}}),
+                 "busy app": (9999, {"busy": True}), "starting": (9999, {"pending": ("x", 1)}), "engine tells nothing": (9999, {"watches": {}})}
+        for name, (idle, other) in cases.items():
+            with self.subTest(name):
+                panel, *_ = self.returning(idle, **other)
+                self.assertEqual(self.go_back(panel), [])
+                panel.launch.assert_not_called()
+        panel, default, now, watch = self.returning(9999)
+        panel.stay.add((now, 9))
+        self.assertEqual(self.go_back(panel), [])
+        self.assertIn("Stays on", panel.return_text(now, panel.running[now]))
+        panel.stay.clear()
+        panel.running[default] = Running(default, 10, 8001, (10,))  # it runs beside the other one
+        self.assertEqual(self.go_back(panel), [])
+
+    def test_a_chat_that_comes_at_the_last_moment_is_not_cut_off(self):
+        panel, _, _, watch = self.returning(1801)
+        watch.look.side_effect = lambda: setattr(watch, "idle", lambda: 0) or True
+        self.assertEqual(self.go_back(panel), [])
+        panel, _, _, watch = self.returning(1801)
+        watch.look.return_value = None  # no answer
+        self.assertEqual(self.go_back(panel), [])
+        panel.launch.assert_not_called()
+
+    def test_line_about_going_back(self):
+        panel, default, now, watch = self.returning(600)
+        name = app.profile(default)[0]
+        self.assertEqual(panel.return_text(now, panel.running[now]), f"Returns to {name} in 20 min")
+        watch.idle.return_value = 0
+        self.assertEqual(panel.return_text(now, panel.running[now]), f"Returns to {name} after 30 min without a chat")
+        watch.stuck = lambda: 360
+        self.assertIn("not moved on for 6 minutes", panel.return_text(now, panel.running[now]))
+        watch.stuck, watch.page, watch.tries = (lambda: 0), None, 5
+        self.assertIn("does not tell", panel.return_text(now, panel.running[now]))
+
+    def test_default_model_is_saved_and_a_damaged_file_turns_it_off(self):
+        with patch.object(app, "FALLBACK_FILE", self.root / "default.json"):
+            self.assertEqual(app.load_fallback(), ("", 30))
+            app.save_fallback("/x/a.sh", 45)
+            self.assertEqual(app.load_fallback(), ("/x/a.sh", 45))
+            for text in ("{", "[]", '{"launcher": 1, "minutes": 5}', '{"launcher": "/a.sh", "minutes": 0}', '{"launcher": "/a.sh", "minutes": true}'):
+                app.FALLBACK_FILE.write_text(text)
+                self.assertEqual(app.load_fallback(), ("", 30))
+
+    def test_launchers_are_read_again_only_after_a_change(self):
+        key = self.launcher("server --port 8001", "a.sh")
+        app.IMPORTS.add(key)
+        self.addCleanup(app.IMPORTS.clear)
+        panel = SimpleNamespace(read=(0, None, None, None))
+        read = app.EngineApp.read_launchers
+        self.assertEqual(read(panel)[0], {key: 8001})
+        with patch.object(app.engine_process, "launcher_port", side_effect=AssertionError):
+            self.assertEqual(read(panel)[0], {key: 8001})
+        Path(key).write_text("server --port 80022")
+        self.assertEqual(read(panel)[0], {key: 0})
+        Path(key).write_text("server --port 8002")
+        self.assertEqual(read(panel)[0], {key: 8002})
+        Path(key).unlink()
+        self.assertFalse(read(panel)[1][0][2])
 
     def test_question_after_a_rebuild_is_asked_once(self):
         key = self.launcher("a", "a.sh")
