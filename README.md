@@ -32,7 +32,8 @@ Tokenburner puts all of that in one window. You keep your own engines and script
   after you close and reopen it.
 - **Web pages when there are any.** Open appears once the engine's port serves a web page. Name a monitor page for an engine,
   such as `/metrics` or a Grafana address, and a Monitor button appears next to the running engine when that page answers.
-  Engines with a dashboard of their own get the button without a setting; this works with Pyroclast for now.
+  Engines with a dashboard of their own get Monitor without a setting, in place of Open; this works with Pyroclast for now.
+- **The running engine at a glance.** Its card shows the graphics cards, slots, port and the context length it was started with.
 - **Slots.** Set 1 to 16 chats at once with a slider next to a model, for every launcher that uses `TOKENBURNER_SLOTS`.
   For the others, the app shows the number it finds in the script.
 - **GPU layout at a glance.** Red cards for AMD, green for NVIDIA; `||` means tensor parallel and `+` means layer split.

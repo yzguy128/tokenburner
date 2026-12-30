@@ -820,6 +820,7 @@ class EngineApp(Gtk.Application):
         self.stars = {}  # launcher -> its star button on this page
         self.undoable = {}  # engine -> its last update, while that can be undone
         self.again = False  # start the app again once it has ended
+        self.contexts = {}  # (launcher, PID) -> context length of a running engine; 0 if it does not tell
         self.watches = {}  # (launcher, PID) -> engine_load.Watch of a running engine with an open port
         self.fallback = load_fallback()
         self.builds = {}  # job file -> an engine from GitHub that is being built
@@ -989,6 +990,10 @@ class EngineApp(Gtk.Application):
                 if not watch or watch.port != item.port:
                     watch = self.watches[key, item.pid] = engine_load.Watch(item.port)
                 watch.look()
+                if (key, item.pid) not in self.contexts and (watch.page or watch.tries > 3):  # it is ready to answer
+                    self.contexts[key, item.pid] = engine_process.context((item.pid, *item.pids)) or engine_load.context(item.port)
+            for known in [known for known in self.contexts if known[1] not in {item.pid for item in self.running.values()}]:
+                self.contexts.pop(known, None)
             for known in [known for known in self.watches if known[1] not in {item.pid for item in self.running.values()}]:
                 self.watches.pop(known, None)
             GLib.idle_add(self.show_chats)
@@ -998,10 +1003,17 @@ class EngineApp(Gtk.Application):
         watch = self.watches.get((key, item.pid))
         return chats_text(watch.load) if watch and item.port else ""
 
+    def details(self, key, item):
+        """The third line of the card of a running engine: facts that stay the same while it runs."""
+        length = self.contexts.get((key, item.pid)) or engine_process.context((item.pid, *item.pids))
+        facts = [f"Context {length:,} tokens" if length else "", f"PID {item.pid}"]
+        return "   ·   ".join(fact for fact in facts if fact)
+
     def show_chats(self):
         for key, item in self.running.items():
             if key in self.chats_labels:
-                for field, text in (self.chats_labels[key], self.chats_now(key, item)), (self.return_lines[key], self.return_text(key, item)):
+                for field, text in ((self.chats_labels[key], self.chats_now(key, item)), (self.detail_lines[key], self.details(key, item)),
+                                    (self.return_lines[key], self.return_text(key, item))):
                     if field.get_text() != text:
                         field.set_text(text)
                         field.set_visible(bool(text))
@@ -1655,7 +1667,7 @@ class EngineApp(Gtk.Application):
         if self.selected is None and running:
             self.selected = family(next(iter(running)))
         clear(self.server)
-        self.chats_labels, self.return_lines = {}, {}
+        self.chats_labels, self.detail_lines, self.return_lines = {}, {}, {}
         (self.server.add_css_class if running else self.server.remove_css_class)("live")
         for key, item in running.items():
             self.server.append(self.running_row(key, item))
@@ -1684,10 +1696,14 @@ class EngineApp(Gtk.Application):
         self.chats_labels[key] = label(self.chats_now(key, item), "metric")
         self.chats_labels[key].set_tooltip_text("Slots: how many chats this engine can answer at once, and how many it is answering now")
         active.append(self.chats_labels[key])
-        where = label((f"localhost:{item.port}   ·   " if item.port else "") + f"PID {item.pid}", "subtle metric")
-        where.set_ellipsize(3)
-        active.append(where)
+        if item.port:
+            where = label(f"localhost:{item.port}", "subtle metric")
+            where.set_ellipsize(3)
+            active.append(where)
         info.append(active)
+        self.detail_lines[key] = label(self.details(key, item), "subtle metric")
+        self.detail_lines[key].set_ellipsize(3)
+        info.append(self.detail_lines[key])
         note = self.return_lines[key] = label(self.return_text(key, item), "subtle")
         note.set_ellipsize(3)
         note.set_visible(bool(note.get_text()))
@@ -1700,9 +1716,10 @@ class EngineApp(Gtk.Application):
             keep.set_tooltip_text("Let the default model come back when this one is idle" if stays else
                                   "Keep this model on, also when nobody uses it")
             line.append(keep)
+        row.append(gpu_icons(key))
         # Only what answered: many engines have no web page at all.
         pages = {"Open": engine_page.main_page(item.port), "Monitor": monitor_page(key, item.port)} if item.port else {}
-        if pages.get("Monitor") == pages.get("Open"):
+        if pages.get("Monitor") == pages.get("Open") or dashboard(key):  # its own dashboard shows the same and more
             pages.pop("Open", None)
         for name, url in pages.items():
             if (item.pid, url) in self.pages:

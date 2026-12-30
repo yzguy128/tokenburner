@@ -135,6 +135,14 @@ class ProcessTests(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "No terminal"):
             ep.in_terminal(lambda _: None, "", "/", [])
 
+    def test_context_length_from_the_command_line(self):
+        for words, length in ((("--ctx", "262144"), 262144), (("--ctx-size=8192",), 8192), (("-c", "32k"), 32768), (("--max-model-len", "4096"), 4096),
+                              (("-c", "0"), 0), (("-c",), 0), (("--port", "8080"), 0)):
+            with subprocess.Popen([sys.executable, "-c", "print(flush=True); input()", *words], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as run:
+                run.stdout.readline()
+                self.assertEqual(ep.context((999999999, run.pid)), length, words)
+                run.communicate(b"\n")
+
 
 if __name__ == "__main__":
     unittest.main()

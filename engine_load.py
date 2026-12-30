@@ -66,6 +66,18 @@ def load(port, pages=PAGES):
     return None, None
 
 
+def context(port):
+    """The context length in tokens as the server tells it, or 0. For an engine that chose it by itself."""
+    for path, find in (("/props", lambda page: page["default_generation_settings"]["n_ctx"]),
+                       ("/v1/models", lambda page: page["data"][0]["max_model_len"])):
+        try:
+            if (text := get(port, path)) and type(length := find(json.loads(text))) is int and length > 0:
+                return length
+        except (OSError, http.client.HTTPException, ValueError, LookupError, TypeError):
+            continue
+    return 0
+
+
 class Watch:
     """Follows one running engine: since when it is idle, or answers without getting on."""
 

@@ -176,6 +176,24 @@ def running(launchers, ports=None):
     return sorted(found, key=lambda item: item.launcher)
 
 
+CONTEXT = "--ctx", "--ctx-size", "-c", "--max-model-len", "--context-length", "--max-ctx"
+
+
+def context(pids):
+    """The context length in tokens that a program was started with, or 0 if its command line does not tell."""
+    for pid in pids:
+        try:
+            words = [os.fsdecode(word) for word in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")]
+        except OSError:
+            continue  # another user's, or gone
+        for word, after in zip(words, [*words[1:], ""]):
+            name, mark, value = word.partition("=")
+            value = value if mark else after
+            if name in CONTEXT and (found := re.fullmatch(r"(\d{1,9})([kK]?)", value)) and int(found[1]):
+                return int(found[1]) * (1024 if found[2] else 1)
+    return 0
+
+
 def using(folder):
     """["name (PID n)"] of the programs that run from a folder, whoever started them."""
     root, found = os.path.realpath(folder) + "/", []
