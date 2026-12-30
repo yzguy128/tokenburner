@@ -1,4 +1,4 @@
-<p align="center"><img src="icons/logo-card.svg" alt="Tokenburner" width="860"></p>
+<p align="center"><img src="icons/logo.svg" alt="Tokenburner" width="860"></p>
 
 <p align="center"><b>Run your local LLM engines from one window, and stay current with new commits for your favorite open source engines.</b><br>
 Start, stop and switch llama.cpp, vLLM, or anything else you start with a Bash script.<br>
