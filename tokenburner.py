@@ -40,6 +40,8 @@ RELEASE_SECONDS = 24 * 3600  # between looks for a new release of this app
 IMPORT_FILE = CONFIG / "launchers.json"
 CATEGORY_FILE = CONFIG / "engines.json"  # added engines, and which engine each launcher belongs to
 SLOTS_FILE = CONFIG / "slots.json"  # slots, for the launchers where the user chose
+NAMES_FILE = CONFIG / "names.json"  # names, for the launchers where the user wrote one
+LONGEST_NAME = 60
 MOST_SLOTS = 16  # the end of the slider; an engine may allow fewer
 SLOT_SETTINGS = "TOKENBURNER_SLOTS", "PYROCLAST_SLOTS"  # what a script may use to receive the choice
 LOGO_DIR = CONFIG / "logos"
@@ -58,6 +60,7 @@ CATEGORIES = {}  # name -> {"logo": file name in LOGO_DIR or "", "match": [lower
                  # "monitor": address of a web page or ""}
 ASSIGNED = {}    # launcher -> category
 DESCRIBED = {}   # launcher -> what refresh() last read from it
+NAMES = {}       # launcher -> the user's own name for it
 VARIANTS = {}    # launcher -> words that tell it from others on its page with the same model
 
 
@@ -274,17 +277,48 @@ def load_slots():
         return {}
 
 
-def profile(key):
+def load_names():
+    """The user's names by launcher. A damaged file only loses the names."""
+    try:
+        saved = json.loads(NAMES_FILE.read_text())
+        return {key: name for key, name in saved.items() if isinstance(name, str) and name and tidy_name(name) == name}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def tidy_name(text):
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())[:LONGEST_NAME].strip()
+
+
+def save_name(key, text):
+    """Remember the user's name for a launcher. An empty one, or the app's own, brings the app's own back."""
+    name = tidy_name(text)
+    names = {**load_names(), key: name}
+    if not name or name == guessed_profile(key)[0]:
+        del names[key]
+    write_json(NAMES_FILE, names)
+    NAMES.clear()
+    NAMES.update(names)
+    name_variants()
+
+
+def guessed_profile(key):
+    """The (title, details) the app finds itself."""
     title, details = DESCRIBED.get(key) or imported_model(key) or (Path(key).stem, "")
     return title + (f" · {VARIANTS[key]}" if VARIANTS.get(key) else ""), details or str(Path(key).parent)
+
+
+def profile(key):
+    title, details = guessed_profile(key)
+    return (NAMES[key], f"{title}  ·  {details}") if key in NAMES else (title, details)
 
 
 def name_variants():
     """Give launchers that would look the same in the list a few words that tell them apart."""
     VARIANTS.clear()
     alike = {}
-    for key in IMPORTS:
-        alike.setdefault((family(key), *profile(key)), []).append(key)
+    for key in IMPORTS - NAMES.keys():
+        alike.setdefault((family(key), *guessed_profile(key)), []).append(key)
     for (engine, *texts), keys in alike.items():
         if len(keys) > 1:
             VARIANTS.update(tell_apart({key: engine_folder(key) for key in keys}, " ".join((engine, *texts))))
@@ -521,6 +555,9 @@ headerbar {background:#202122; color:#edf0f1; border-bottom:1px solid #292e30;}
 .panel button.quiet:hover {background:#321c19; color:#ff9483;}
 .panel button.icon {padding:4px;}
 .panel button.icon:hover {background:#30383b;}
+.panel button.rename {padding:2px; min-height:0; min-width:0; color:#6d787d;}
+.panel button.rename:hover {color:#edf0f1;}
+.panel entry.name {min-height:26px; padding:0 8px; font-weight:bold;}
 .panel button.release {color:#ff995e; border-color:#74452b;}
 .commit {font-family:monospace; font-size:10.5px; font-weight:normal; color:#7f8a8f;}
 .panel scale.slots {padding:4px 6px;}
@@ -672,6 +709,8 @@ class EngineApp(Gtk.Application):
         self.selected = None
         self.state = None
         self.slots = load_slots()
+        self.editing = None  # the field in which a name is being written
+        NAMES.update(load_names())
         self.chats = {}  # launcher -> chats_text()
         self.chats_labels = {}
         self.versions = {}  # engine folder -> engine_versions()
@@ -1179,6 +1218,8 @@ class EngineApp(Gtk.Application):
         Gtk.UriLauncher.new(url).launch(self.window, None, None)
 
     def render(self):
+        if self.editing:
+            return  # would take the field away while the user types; edit_name() draws again after it
         groups = {name: [] for name in CATEGORIES}
         for key in IMPORTS:
             groups.setdefault(family(key), []).append(key)
@@ -1260,8 +1301,17 @@ class EngineApp(Gtk.Application):
             name, detail = profile(key)
             info = box(True, 3)
             info.set_valign(Gtk.Align.CENTER)
+            info.set_hexpand(True)
             title, subtitle, files = label(name, "strong", True), label(detail, "subtle"), loaded_files(key)
-            info.append(title)
+            heading = box(gap=4)
+            title.set_hexpand(False)
+            heading.append(title)
+            pencil = button("", lambda k=key, h=heading: self.edit_name(k, h), "quiet icon rename")
+            pencil.set_icon_name("document-edit-symbolic")
+            pencil.set_tooltip_text("Change the name")
+            pencil.update_property([Gtk.AccessibleProperty.LABEL], [f"Change the name of {name}"])
+            heading.append(pencil)
+            info.append(heading)
             second = box(gap=7)
             second.append(subtitle)
             if kind := freed_model(key, files.get("Model", ()), MODELS):
@@ -1380,6 +1430,54 @@ class EngineApp(Gtk.Application):
                 self.choose_slots(key, n)
         slider.connect("value-changed", moved)
         return side
+
+    def edit_name(self, key, heading):
+        """Write a name in the place of the old one: Enter or a click elsewhere keeps it, Escape does not."""
+        if self.editing:
+            return
+        before = profile(key)[0]
+        entry = Gtk.Entry(text=before, max_length=LONGEST_NAME, hexpand=True, width_chars=12)
+        self.editing = entry
+        entry.set_placeholder_text(guessed_profile(key)[0])
+        entry.set_tooltip_text("Enter saves, Escape cancels. Leave it empty for the name the app finds itself.")
+        entry.update_property([Gtk.AccessibleProperty.LABEL], ["Name"])
+        entry.add_css_class("name")
+        clear(heading)
+        heading.append(entry)
+
+        def redraw():
+            self.refresh(force=True)
+            if self.busy:  # then refresh() does nothing
+                self.render()
+            return False
+
+        def finish(save):
+            if self.editing is not entry:  # a closed field may still lose the focus later
+                return
+            self.editing = None
+            text = entry.get_text()
+            if save and tidy_name(text) != before:
+                try:
+                    save_name(key, text)
+                    same = [k for k in IMPORTS if k != key and family(k) == family(key) and profile(k)[0] == profile(key)[0]]
+                    self.status.set_text(f"The name is now {profile(key)[0]}." + (" Another launcher here has the same name." if same else ""))
+                except OSError as exc:
+                    self.status.set_text(f"Could not save the name: {exc}")
+            GLib.idle_add(redraw)
+
+        def pressed(_, value, *__):
+            if value == Gdk.KEY_Escape:
+                finish(False)
+            return value == Gdk.KEY_Escape
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", pressed)
+        entry.add_controller(keys)
+        focus = Gtk.EventControllerFocus()
+        focus.connect("leave", lambda _: finish(True))
+        entry.add_controller(focus)
+        entry.connect("activate", lambda _: finish(True))
+        entry.grab_focus()  # selects the old name
 
     def choose_slots(self, key, n):
         self.slots[key] = n

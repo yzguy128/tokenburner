@@ -19,7 +19,7 @@ class AppTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         config = self.root / "config"
-        changes = patch.multiple(app, IMPORTS=set(), CATEGORIES={}, ASSIGNED={}, DESCRIBED={}, VARIANTS={}, MODELS=self.root / "models",
+        changes = patch.multiple(app, IMPORTS=set(), CATEGORIES={}, ASSIGNED={}, DESCRIBED={}, VARIANTS={}, NAMES={}, NAMES_FILE=config / "names.json", MODELS=self.root / "models",
                                  IMPORT_FILE=config / "launchers.json", CATEGORY_FILE=config / "engines.json",
                                  SLOTS_FILE=config / "slots.json", LOGO_DIR=config / "logos")
         changes.start()
@@ -48,6 +48,24 @@ class AppTests(unittest.TestCase):
         app.save_imports(app.IMPORTS - {keys[0]})
         app.name_variants()
         self.assertEqual(app.profile(keys[1])[0], "Foo 7B")
+
+    def test_own_names(self):
+        keys = [self.launcher("vllm serve org/Foo-7B-AWQ", name) for name in ("foo.sh", "foo-fast.sh", "foo-long.sh")]
+        app.name_variants()
+        app.save_name(keys[1], "  My \n quick  one ")
+        self.assertEqual([app.profile(k)[0] for k in keys], ["Foo 7B", "My quick one", "Foo 7B · long"])
+        self.assertIn("Foo 7B", app.profile(keys[1])[1])  # the model still shows
+        self.assertEqual(app.load_names(), {keys[1]: "My quick one"})
+        app.save_name(keys[2], "x" * 500)
+        self.assertEqual(len(app.load_names()[keys[2]]), app.LONGEST_NAME)
+        for back in ("", "   ", "Foo 7B"):
+            app.save_name(keys[1], "Other")
+            app.save_name(keys[1], back)
+            self.assertNotIn(keys[1], app.load_names(), back)
+        app.NAMES_FILE.write_text('{"/a.sh": 5, "/b.sh": "", "/c.sh": "fine"}')
+        self.assertEqual(app.load_names(), {"/c.sh": "fine"})
+        app.NAMES_FILE.write_text("[broken")
+        self.assertEqual(app.load_names(), {})
 
     def test_engine_lifecycle(self):
         key = self.launcher("vllm serve x")

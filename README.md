@@ -137,6 +137,8 @@ Your settings are kept elsewhere, so they stay. Set `TOKENBURNER_NO_RELEASE_CHEC
 Launchers that would look the same get a few words that tell them apart, like **Qwen4 35B · long context**. They come from
 the engine's folder, the script's name or the script's folder, in that order. So `qwen4-long-context.sh` is a better name than `run2.sh`.
 
+Not the name you want? Choose the pencil next to it and write your own. Leave it empty to get the app's name back.
+
 A launcher may hand over to another script, also with settings or an engine profile. The app follows it to find the model, GPUs and engine.
 
 ### Let the app set the slots
