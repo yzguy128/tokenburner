@@ -524,6 +524,7 @@ def gpu_layout(key):
     return launcher_layout(key, MODELS)
 
 
+CARDS_PER_ROW = 4  # in the memory meters
 GPU_MAKERS = {"nvidia": ("0x10de", r"cuda|nvidia"), "amd": ("0x1002", r"\brocm|\bhip_|\brocr_|\bhsa_")}  # PCI number, words in scripts
 
 
@@ -672,6 +673,7 @@ image.folder:hover {color:#ff995e;}
 .panel progressbar progress {background:#ff8745; border:none; min-height:5px; min-width:5px;}
 .panel .memory {padding:12px 14px;}
 .panel .memory progressbar trough, .panel .memory progressbar progress {min-height:8px; border-radius:4px;}
+.panel .memory progressbar trough {min-width:100px;}
 .panel .memory .metric {font-size:11px;}
 .panel .memory .percent {color:#ff995e; font-weight:bold;}
 """
@@ -891,10 +893,10 @@ class EngineApp(Gtk.Application):
         self.storage = Gtk.ProgressBar()
         side.append(self.storage)
         self.space = label("", "subtle metric", True)
-        line = box()
-        line.append(self.space)
-        line.append(label(f"Version {app_release.VERSION}", "subtle metric"))
-        side.append(line)
+        lines = box(True, 4)
+        lines.append(self.space)
+        lines.append(label(f"Version {app_release.VERSION}", "subtle metric"))
+        side.append(lines)
         main = box(True, 17, 24)
         main.set_hexpand(True)
         self.panel.append(main)
@@ -914,13 +916,12 @@ class EngineApp(Gtk.Application):
         self.status.set_wrap(True)
         self.status.set_max_width_chars(70)
         main.append(self.status)
-        footer = box(gap=24, classes="memory surface")
+        footer = style(Gtk.Grid(column_spacing=24, row_spacing=12, column_homogeneous=True), "memory surface")
         footer.set_margin_top(14)
         footer.set_margin_bottom(14)
-        footer.set_homogeneous(True)
         main.append(footer)
         self.meters = []
-        cards = [*amd_gpus(), *NvidiaGpus().readers()][:4]
+        cards = [*amd_gpus(), *NvidiaGpus().readers()]
         for index, (card, read) in enumerate([("", memory_usage), *cards]):
             name = f"GPU {index - 1} VRAM" if index else "SYSTEM RAM"
             meter = box(True, 6)
@@ -936,7 +937,8 @@ class EngineApp(Gtk.Application):
             meter.append(value)
             if card:
                 meter.set_tooltip_text(card)
-            footer.append(meter)
+            row, column = divmod(max(0, index - 1), CARDS_PER_ROW)
+            footer.attach(meter, column + 1 if index else 0, row, 1, 1)  # the cards beside the RAM, in rows
             self.meters.append((read, bar, percent, value))
         self.refresh_memory()
         GLib.timeout_add_seconds(1, self.refresh_memory)

@@ -6,7 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from engine_detect import detect_engine  # noqa: E402
 from engine_gpu import launcher_layout  # noqa: E402
-from engine_model import FREED, describe_model, freed_model, launcher_slots, program_folder, split_name  # noqa: E402
+from engine_model import FREED, READ, describe_model, freed_model, launcher_slots, program_folder, split_name  # noqa: E402
 
 
 class LauncherTests(unittest.TestCase):
@@ -161,6 +161,19 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(freed_model(script, [root / name], root), expected, name)
             for kind in FREED:
                 self.assertTrue((Path(__file__).resolve().parents[1] / f"icons/{kind}.svg").is_file())
+
+    def test_many_cards(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "run.sh"
+            for text, layout in (("llama-server -m a.gguf --device " + ",".join(f"CUDA{n}" for n in range(8)), (8, "Layer Split")),
+                                 ("llama-server -m a.gguf -dev ROCm0,ROCm1 -sm none", (1, "")),
+                                 ("llama-server -m a.gguf -dev ROCm0,ROCm1 -sm row", (2, "Row Split")),
+                                 ("llama-server -m a.gguf --device CUDA0", (1, "")),
+                                 ("server --gpu 0,1", (0, "Unknown")),
+                                 ("vllm serve a --tensor-parallel-size 8", (8, "Tensor Parallel"))):
+                path.write_text(text + "\n")
+                READ.clear()
+                self.assertEqual(launcher_layout(path, Path(folder)), layout, text)
 
 
 if __name__ == "__main__":

@@ -89,6 +89,8 @@ def script_layout(path: Path, models: Path, overrides=None):
         return max(2, (weights or devices or visible).count(",") + 1), LAYER
     if split == "row":
         return max(2, (weights or devices or visible).count(",") + 1), "Row Split"
+    if re.fullmatch(r"[A-Za-z]+\d+(?:,[A-Za-z]+\d+)+", devices) and not split and values.get("LLAMA_TP") != "0":
+        return cards, LAYER  # names like CUDA0,CUDA1 are llama.cpp's, which splits by layer unless told otherwise
     if re.fullmatch(r"(?:[A-Za-z]+:?)?\d+", devices or visible) or values.get("LLAMA_TP") == "0":
         return SINGLE
     return UNKNOWN
