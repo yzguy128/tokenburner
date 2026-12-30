@@ -92,6 +92,8 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 
 If you built the engine on this computer yourself, you most likely have all of this already.
 
+**New to building from source?** [Learn how, step by step](BUILDING.md), or hand that page to your AI assistant.
+
 ## Run
 
 ```bash

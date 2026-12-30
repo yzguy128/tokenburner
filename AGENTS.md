@@ -87,6 +87,8 @@ The user can pick a logo or one of the app's icons later with **Edit engine…**
 }
 ```
 
+If the engine still has to be built from source, follow [BUILDING.md](BUILDING.md).
+
 ## Update an engine
 
 The user can do this in the app: open the notice about new commits and choose **Update…**. If they ask you to do it,
