@@ -664,6 +664,8 @@ image.folder:hover {color:#ff995e;}
 .panel scale.slots highlight {background:#ff8745; border:none; margin:0; min-width:5px; min-height:5px; border-radius:3px;}
 .panel scale.slots slider {background:#edf0f1; border:none; box-shadow:none; min-width:13px; min-height:13px; margin:-4px; border-radius:7px;}
 .surface {background:#0d1213; border:1px solid #252c2e; border-radius:7px;}
+.suggestion {background:#1a120d; border:1px solid #a35a31; border-radius:7px; padding:14px;}
+.suggestion .command {font-family:monospace; font-size:13px; background:#080c0d; border-radius:4px; padding:10px;}
 .live {background:#101415; border-left:3px solid #ff8745;}
 .panel separator {background:#262c2e; min-height:1px;}
 .panel progressbar trough {background:#303738; border:none; min-height:5px;}
@@ -1413,11 +1415,12 @@ class EngineApp(Gtk.Application):
         advice = wrapped("")
         advice.set_selectable(True)
         advice.set_valign(Gtk.Align.START)
+        low = 230 if build or version or not clone else 130  # leaves room for the suggested build command
         scroll = Gtk.ScrolledWindow(vexpand=True, visible=False)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroll.set_child(advice)
         content.append(scroll)
-        command = Gtk.Entry(text=build, placeholder_text="cmake --build build")
+        command = Gtk.Entry(text=build, placeholder_text="Enter the build command")
         command.update_property([Gtk.AccessibleProperty.LABEL], ["Build command"])
         error = wrapped("", "accent")
         if version:
@@ -1425,22 +1428,29 @@ class EngineApp(Gtk.Application):
                                    "If the new version cannot start, the one you have is put back.", "subtle"))
         elif clone:
             content.append(label("Build command, run in the engine folder", "subtle"))
-            content.append(command)
             if not build:
                 content.append(wrapped("The build command could not be detected. Check the GitHub repository for instructions, "
-                                       "then enter the command here to continue.", "accent"))
+                                       "then enter the command here to continue."))
                 page = source.url + (f"/tree/{source.branch}" if source.branch else "")
                 link = button(page, lambda: self.open_page(page), "quiet")
                 link.set_tooltip_text("Open the repository in the browser")
                 link.set_halign(Gtk.Align.START)
                 content.append(link)
                 hint = wrapped("", "subtle")
-                hint.set_visible(False)
-                content.append(hint)
-                use = button("Use this command", lambda: (command.set_text(suggested[0]), use.set_visible(False)))
+                found_command = wrapped("", "command")
+
+                def take():
+                    command.set_text(suggested[0])
+                    use.set_label("Entered below")
+                    use.set_sensitive(False)
+                use = button("Use this command", take, "go")
                 use.set_halign(Gtk.Align.START)
-                use.set_visible(False)
-                content.append(use)
+                suggestion = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, visible=False), "suggestion")
+                title = label("", "strong accent")
+                for item in (title, found_command, hint, use):
+                    suggestion.append(item)
+                content.append(suggestion)
+            content.append(command)
             content.append(wrapped("Pull only: new code, no compiling.   Pull and rebuild: new code, then this command in a terminal.\n"
                                    f"Both stop {source.name} first if it runs, and keep your launchers and local changes.", "subtle"))
         content.append(error)
@@ -1457,24 +1467,19 @@ class EngineApp(Gtk.Application):
                 advice.set_text(text)
                 scroll.set_visible(True)
                 height = advice.measure(Gtk.Orientation.VERTICAL, scroll.get_width())[1]
-                scroll.set_min_content_height(max(230, min(height, 440 if build or version else 230)))
+                scroll.set_min_content_height(max(low, min(height, 440 if low == 230 else low)))
             return False
 
-        def searching(name):
-            if not closed:
-                hint.set_text(f"{name} is looking for the command in the engine's guide…")
-                hint.set_visible(True)
-            return False
-
-        def suggest(name, text, place=""):
-            """A build command from the engine's guide. It is only used if the user takes it."""
+        def suggest(title_text, hint_text, text=""):
+            """The box for a build command from the engine's guide. It is only used if the user takes it."""
             if not closed:
                 suggested[0] = text
-                hint.set_text((f"{name} found this in the engine's guide. Compare it with the instructions; it can be wrong."
-                               + (f" It builds in {place}, the folder your launchers use." if place else "") + f"\n{text}") if text else
-                              f"{name} found no command in the engine's guide.")
-                hint.set_visible(True)
-                use.set_visible(bool(text) and not command.get_text().strip())
+                title.set_text(title_text)
+                hint.set_text(hint_text)
+                found_command.set_text(text)
+                found_command.set_visible(bool(text))
+                use.set_visible(bool(text))
+                suggestion.set_visible(True)
             return False
 
         def decide():
@@ -1508,7 +1513,7 @@ class EngineApp(Gtk.Application):
             name, port = profile(servers[0][0])[0], servers[0][1]
             chats.append(chat := engine_review.Chat(port))
             who.set_text(f"{name} on port {port} is reading the update…")
-            scroll.set_min_content_height(230)
+            scroll.set_min_content_height(low)
             scroll.set_visible(True)
 
             def run():
@@ -1523,14 +1528,20 @@ class EngineApp(Gtk.Application):
                 GLib.idle_add(decide)
                 if build or version or not clone or closed:
                     return
-                GLib.idle_add(searching, name)
+                GLib.idle_add(suggest, "Looking for a build command…", f"{name} is reading the engine's guide.")
                 try:
                     found = engine_build.suggest(source, commits[0].id, gpu_makers(),
                                                  [p for key in launchers for p in built_programs(key, MODELS)],
                                                  lambda prompts: chat.ask(prompts, lambda _: None))
                 except Exception:  # as above
                     found = "", ""
-                GLib.idle_add(suggest, name, *found)
+                text, place = found
+                if text:
+                    GLib.idle_add(suggest, "Build command suggested by your local model",
+                                  f"{name} found it in the engine's guide. It can be wrong, so compare it with the instructions."
+                                  + (f" It builds in {place}, the folder your launchers use." if place else ""), text)
+                else:
+                    GLib.idle_add(suggest, "No build command found", f"{name} found none in the engine's guide.")
             threading.Thread(target=run, daemon=True).start()
 
         def response(_, result):
