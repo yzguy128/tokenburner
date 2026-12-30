@@ -1,5 +1,7 @@
 <p align="center"><img src="icons/logo.svg" alt="Tokenburner" width="860"></p>
 
+<h3 align="center">Burn tokens on your own graphics cards, not in the cloud.</h3>
+
 <p align="center"><b>Run your local LLM engines from one window, and stay current with new commits for your favorite open source engines.</b><br>
 Start, stop and switch llama.cpp, vLLM, or anything else you start with a Bash script.<br>
 See what is new on GitHub, let your own model compare it with your local changes, then update.<br>
