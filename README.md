@@ -40,13 +40,14 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 - **Live memory.** System RAM, and the memory of up to four graphics cards.
 - **Get an engine from GitHub.** Paste its address. The app reads how it is built, checks for the tools you need and names the
   command that installs the missing ones. You choose the folder and the graphics card; it downloads and builds the engine in a
-  terminal and adds it to the list. It knows CMake projects like llama.cpp and Rust projects; for others, enter the command from
+  terminal and adds it to the list, with the icon from its repository. The model you are running reads the engine's guide and
+  checks the build command. It knows CMake projects like llama.cpp and Rust projects; for others, enter the command from
   their guide.
 - **Update notices.** Give an engine its GitHub address and the app lists new commits.
 - **Tells you about its own updates.** Once a day it asks GitHub for a newer Tokenburner. See what is new, then let the app
   update and restart itself.
 - **Updates with advice from your own model.** The model you are running compares the new commits with your local changes
-  and launchers. Then you choose: pull only, pull and rebuild, or leave it. Nothing is sent to an online AI.
+  and launchers. If none is running, start a favorite right there. Then you choose: pull only, pull and rebuild, or leave it. Nothing is sent to an online AI.
 - **Undo an engine update.** Before a rebuild the app keeps a copy of the program you have. One click puts the program, the code and
   your local changes back. If the rebuild fails, the terminal offers it right away.
 - **A test question after a rebuild.** The first time the rebuilt engine runs, the app asks it an easy sum. If the answer is wrong, it offers

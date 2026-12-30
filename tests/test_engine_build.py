@@ -60,6 +60,18 @@ class PlanTests(unittest.TestCase):
         with patch.object(eb.shutil, "which", return_value=None):
             self.assertEqual([t.package for t in eb.tools(plan({"Cargo.toml": ""}), "", "/") if not t.found and t.package], ["git", "cargo", "compiler"])
 
+    def test_model_gets_the_guide_and_its_command_is_only_proposed(self):
+        fast = plan({"README.md": "# Fast\nnews\n## Chat\nhello\n## Building\nrun ./make.sh --rocm\n", "docs/build.md": "cmake it"})
+        self.assertIn("./make.sh --rocm", fast.guide)
+        self.assertNotIn("hello", fast.guide)
+        text = eb.for_model(fast, "", [eb.Tool("Git", False, "git")], "", ["amd"], 8000)
+        self.assertIn("Git: MISSING", text)
+        self.assertLess(text.index("=== DATA"), text.index("./make.sh"))
+        self.assertLess(len(eb.for_model(fast, "", [], "", [], 10)), len(text))
+        self.assertEqual(eb.advised("Fine.\nCOMMAND: `./make.sh --rocm`"), ("Fine.", "./make.sh --rocm"))
+        for answer in ("No idea", "No.\nCOMMAND: none", "x\nCOMMAND: sudo make install"):
+            self.assertEqual(eb.advised(answer)[1], "")
+
     def test_cards(self):
         with tempfile.TemporaryDirectory() as temp:
             nodes, drm = Path(temp, "nodes"), Path(temp, "drm")

@@ -358,9 +358,10 @@ class AppTests(unittest.TestCase):
     def test_engine_that_was_built_is_added(self):
         folder = self.root / "fast"
         (folder / ".git").mkdir(parents=True)
-        item = {"name": "Fast", "folder": str(folder), "repo": "https://github.com/a/fast", "build": "make x", "own": True, "state": "done"}
-        panel = SimpleNamespace(status=Mock(), refresh=Mock(), render=Mock(), ask=Mock(), selected=None)
+        item = {"name": "Fast", "folder": str(folder), "repo": "https://github.com/a/fast", "build": "make x", "own": True, "show": True, "state": "done"}
+        panel = SimpleNamespace(status=Mock(), refresh=Mock(), render=Mock(), ask=Mock(), open_folder=Mock(), selected=None)
         app.EngineApp.end_build(panel, item)
+        panel.open_folder.assert_called_once_with(str(folder))
         self.assertEqual((panel.selected, app.CATEGORIES["Fast"]["match"], app.CATEGORIES["Fast"]["build"]), ("Fast", [str(folder)], "make x"))
         app.EngineApp.end_build(panel, {**item, "name": "Other", "state": "build-failed"})
         self.assertNotIn("Other", app.CATEGORIES)

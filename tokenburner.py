@@ -25,6 +25,7 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk
 
 import app_release
 import engine_build
+import engine_icon
 import engine_load
 import engine_page
 import engine_process
@@ -507,6 +508,17 @@ def save_fallback(key, minutes):
     write_json(FALLBACK_FILE, {"launcher": key, "minutes": minutes})
 
 
+def by_favorite(keys):
+    """Launchers for a list to choose from: the favorites first."""
+    return sorted(keys, key=lambda key: (key not in STARRED, group_order(family(key)), profile(key)))
+
+
+def model_picker(keys, name):
+    picker = Gtk.DropDown.new_from_strings([("★  " if key in STARRED else "") + "  ·  ".join((family(key), *profile(key))) for key in keys])
+    picker.update_property([Gtk.AccessibleProperty.LABEL], [name])
+    return picker
+
+
 def gpu_layout(key):
     """GPU count and distribution mode a launcher asks for."""
     return launcher_layout(key, MODELS)
@@ -627,6 +639,8 @@ headerbar {background:#202122; color:#edf0f1; border-bottom:1px solid #292e30;}
 .panel button.go:hover {background:#ffa66f;}
 .panel button.quiet {background:transparent; border:none; color:#aab2b5; padding:6px; font-size:13px;}
 .panel button.quiet:hover {background:#321c19; color:#ff9483;}
+.panel menubutton.folders button {background:transparent; border:none; color:#aab2b5; padding:4px;}
+.panel menubutton.folders button:hover {background:#30383b;}
 .panel button.icon {padding:4px;}
 .panel button.icon:hover {background:#30383b;}
 .panel button.rename {padding:2px; min-height:0; min-width:0; color:#6d787d;}
@@ -1059,7 +1073,7 @@ class EngineApp(Gtk.Application):
         about.set_wrap(True)
         about.set_max_width_chars(56)
         content.append(about)
-        keys = sorted(IMPORTS, key=lambda key: (key not in STARRED, group_order(family(key)), profile(key)))
+        keys = by_favorite(IMPORTS)
         if not keys:
             self.status.set_text("Import a launcher first, then choose it as the default model.")
             dialog.destroy()
@@ -1070,8 +1084,7 @@ class EngineApp(Gtk.Application):
         switch.update_property([Gtk.AccessibleProperty.LABEL], ["Return to the default model"])
         first.append(switch)
         content.append(first)
-        picker = Gtk.DropDown.new_from_strings([("★  " if key in STARRED else "") + "  ·  ".join((family(key), *profile(key))) for key in keys])
-        picker.update_property([Gtk.AccessibleProperty.LABEL], ["Default model"])
+        picker = model_picker(keys, "Default model")
         likely = [self.fallback[0], *favorites(), *self.running]  # a first proposal; nothing is on before Save
         picker.set_selected(next(keys.index(key) for key in (*likely, *keys) if key in keys))
         content.append(picker)
@@ -1347,8 +1360,7 @@ class EngineApp(Gtk.Application):
         launchers = [] if version else sorted(key for key in IMPORTS if family(key) == source.name)
         folder = source.folder if clone else next((f for _, f in category_folders(source.name, launchers)), None)
         build = "" if version else CATEGORIES[source.name].get("build", "") or (engine_update.build_command(folder, launchers) if clone else "")
-        server = next(((key, item.port) for key, item in self.running.items() if item.port), None)
-        chat = engine_review.Chat(server[1]) if server else None
+        servers, compared, chats = [], [], []
 
         dialog = Gtk.Dialog(transient_for=self.window, modal=True, title=f"Update {source.name}", default_width=700)
         dialog.add_css_class("panel")
@@ -1376,14 +1388,12 @@ class EngineApp(Gtk.Application):
         content.append(wrapped(f"{commits[0].short}  {commits[0].title}", "strong"))
         facts = wrapped("Comparing with your local changes…", "subtle")
         content.append(facts)
-        who = wrapped(f"{profile(server[0])[0]} on port {server[1]} is reading the update…" if server else
-                      "No engine is running, so no model can compare this for you. Start one and open this window again, "
-                      "or decide yourself.", "accent")
-        content.append(who)
+        help_area, who = self.helper("compare this update with your changes", lambda *found: (servers.append(found), advise()))
+        content.append(help_area)
         advice = wrapped("")
         advice.set_selectable(True)
         advice.set_valign(Gtk.Align.START)
-        scroll = Gtk.ScrolledWindow(vexpand=True, min_content_height=230 if server else 0)
+        scroll = Gtk.ScrolledWindow(vexpand=True, visible=False)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroll.set_child(advice)
         content.append(scroll)
@@ -1410,6 +1420,7 @@ class EngineApp(Gtk.Application):
             """Show the whole answer without scrolling where possible: the advice itself is its last line."""
             if not closed:
                 advice.set_text(text)
+                scroll.set_visible(True)
                 height = advice.measure(Gtk.Orientation.VERTICAL, scroll.get_width())[1]
                 scroll.set_min_content_height(max(230, min(height, 440)))
             return False
@@ -1425,18 +1436,40 @@ class EngineApp(Gtk.Application):
                 found = engine_review.compare(source, commits[0].id)
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 GLib.idle_add(show, facts, f"Cannot compare: {exc}")
-                GLib.idle_add(show, who, "")
+                GLib.idle_add(help_area.set_visible, False)
                 return  # without knowing the local changes nothing is updated
             GLib.idle_add(show, facts, engine_review.summary(found).replace("this engine", APP_NAME if version else "this engine"))
-            if chat and not closed:
+            GLib.idle_add(ready, found)
+
+        def ready(found):
+            compared.append(found)
+            if servers:
+                advise()
+            else:
+                decide()  # the user may start a model, or do without
+            return False
+
+        def advise():
+            """Ask the model, once both it and the comparison are there."""
+            if not servers or not compared or closed:
+                return
+            name, port = profile(servers[0][0])[0], servers[0][1]
+            chats.append(chat := engine_review.Chat(port))
+            who.set_text(f"{name} on port {port} is reading the update…")
+            scroll.set_min_content_height(230)
+            scroll.set_visible(True)
+
+            def run():
                 try:
-                    answer = chat.ask([engine_review.for_model(source, commits, found, launchers, MODELS, build, folder, limit, bool(version))
-                                       for limit in engine_review.LIMITS], lambda text: GLib.idle_add(show, advice, text))
+                    answer = engine_review.ask_patiently(chat, [
+                        engine_review.for_model(source, commits, compared[0], launchers, MODELS, build, folder, limit, bool(version))
+                        for limit in engine_review.LIMITS], lambda text: GLib.idle_add(show, advice, text))
                     GLib.idle_add(answered, answer)
-                    GLib.idle_add(show, who, f"Advice from {profile(server[0])[0]}. It can be wrong; the choice is yours.")
+                    GLib.idle_add(show, who, f"Advice from {name}. It can be wrong; the choice is yours.")
                 except Exception as exc:  # whatever a server answers, the user can still decide
                     GLib.idle_add(show, who, f"No complete advice from the model: {exc}")
-            GLib.idle_add(decide)
+                GLib.idle_add(decide)
+            threading.Thread(target=run, daemon=True).start()
 
         def response(_, result):
             if result == Gtk.ResponseType.HELP:
@@ -1456,7 +1489,7 @@ class EngineApp(Gtk.Application):
 
         def close(_):
             closed.append(True)
-            if chat:  # hang up, so the model does not write on for nobody
+            for chat in chats:  # hang up, so the model does not write on for nobody
                 chat.cancel()
         dialog.connect("destroy", close)
         dialog.connect("response", response)
@@ -1696,6 +1729,101 @@ class EngineApp(Gtk.Application):
         except OSError as exc:
             self.status.set_text(str(exc))
 
+    def helper(self, purpose, ready=lambda key, port: None):
+        """A line for a window: which running model helps there. If none runs, the user can start one right here.
+
+        ready(key, port) is called once, when a model is there. Returns the area and its text.
+        """
+        area, text = box(True, 8), label("", "accent")
+        text.set_wrap(True)
+        text.set_wrap_mode(2)
+        text.set_max_width_chars(56)
+        area.append(text)
+        keys = by_favorite(key for key in IMPORTS if available(key))
+        line = box(gap=8)
+        problem, asked = [""], [""]
+        if keys:
+            picker = model_picker(keys, "Model to start")
+            picker.set_hexpand(True)
+            line.append(picker)
+
+            def start():
+                asked[0] = keys[picker.get_selected()]
+                self.launch(asked[0])
+                problem[0] = "" if self.pending[0] == asked[0] else self.status.get_text()
+                look()
+            line.append(button("Start model", start))
+        area.append(line)
+        closed = []
+
+        def look():
+            """Whether to look again."""
+            if closed:
+                return False
+            server = next(((key, item.port) for key, item in self.running.items() if item.port), None)
+            loading = self.pending[0] or next(iter(self.running), "")
+            line.set_visible(bool(keys) and not server and not loading)
+            if server:
+                closed.append(True)
+                text.set_text(f"● {profile(server[0])[0]} is running and can help.")
+                ready(*server)
+                return False
+            if loading:
+                text.set_text(f"{profile(loading)[0]} is loading. This can take a few minutes; its terminal shows more.")
+            elif asked[0]:
+                text.set_text(problem[0] or f"{profile(asked[0])[0]} did not start. Its terminal says why.")
+            else:
+                text.set_text(f"No model is running to {purpose}. " + ("Start one, or go on without it." if keys else
+                              "You have no launchers yet, so go on without it."))
+            return True
+
+        def begin(_):
+            if look():
+                GLib.timeout_add(1000, look)
+        area.connect("map", begin)
+        area.connect("destroy", closed.append)
+        return area, text
+
+    def open_folder(self, folder):
+        """Show a folder in the file manager."""
+        if not Path(folder).is_dir():
+            self.status.set_text(f"{folder} is not there any more.")
+            return
+
+        def opened(launcher, result):
+            try:
+                launcher.launch_finish(result)
+            except GLib.Error as exc:
+                self.status.set_text(f"Could not open {folder}: {exc.message}")
+        Gtk.FileLauncher.new(Gio.File.new_for_path(str(folder))).launch(self.window, None, opened)
+
+    def folder_button(self, name, keys):
+        """The icon that opens an engine's folder, or a menu if its launchers use several. None without a folder."""
+        folders = [(tag, folder) for tag, folder in category_folders(name, keys) if folder.is_dir()]
+        if not folders:
+            return None
+        if len(folders) == 1:
+            widget = button("", lambda: self.open_folder(folders[0][1]), "quiet icon")
+            widget.set_tooltip_text(f"Open the engine's folder\n{folders[0][1]}")
+        else:
+            widget, menu, entries = Gtk.MenuButton(valign=Gtk.Align.CENTER), Gtk.Popover(), box(True, 2)
+            menu.add_css_class("panel")
+
+            def choose(folder):
+                menu.popdown()
+                self.open_folder(folder)
+            for tag, folder in folders:
+                entry = button(tag, lambda folder=folder: choose(folder), "quiet")
+                entry.set_tooltip_text(str(folder))
+                entries.append(entry)
+            menu.set_child(entries)
+            widget.set_popover(menu)
+            widget.add_css_class("folders")
+            widget.set_tooltip_text("Open an engine folder")
+        widget.set_icon_name("folder-open-symbolic")
+        widget.update_property([Gtk.AccessibleProperty.LABEL], [f"Open the folder of {name}"])
+        return widget
+
     def open_page(self, url):
         Gtk.UriLauncher.new(url).launch(self.window, None, None)
 
@@ -1773,7 +1901,11 @@ class EngineApp(Gtk.Application):
         chosen = self.selected == FAVORITES
         ids = tuple(starred if chosen else groups[self.selected])
         self.head.append(star_image(35) if chosen else emblem(self.selected, 35))
-        self.head.append(label("Favorites" if chosen else self.selected, "heading", True))
+        self.head.append(label("Favorites" if chosen else self.selected, "heading"))
+        if not chosen and (opens := self.folder_button(self.selected, ids)):
+            self.head.append(opens)
+        self.head.append(box(classes="spring"))
+        self.head.get_last_child().set_hexpand(True)
         self.update_rows(self.selected)
         if self.undoable.get(self.selected):
             back = button("Undo update…", lambda n=self.selected: self.undo_update(n), "quiet")
@@ -2184,6 +2316,7 @@ class EngineApp(Gtk.Application):
         note.set_wrap(True)
         note.set_max_width_chars(56)
         content.append(note)
+        content.append(self.helper("read the engine's guide and check the build command")[0])
         content.append(error)
         closed = []
 
@@ -2217,6 +2350,15 @@ class EngineApp(Gtk.Application):
         """What a repository needs, where to put it and how it is built. The user decides."""
         dialog, content, error = self.form(f"Build {plan.name}", "Download and build")
         dialog.set_default_size(640, -1)
+        area = dialog.get_content_area()
+        area.remove(content)
+        page = Gtk.ScrolledWindow(propagate_natural_height=True, max_content_height=500)  # fits a small screen, whatever the model writes
+        page.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        page.set_child(content)
+        area.append(page)
+        foot = box(True, 8, 20)
+        foot.set_margin_top(4)
+        area.append(foot)
         go = dialog.get_widget_for_response(Gtk.ResponseType.OK)
         address = plan.url + (f"/tree/{plan.branch}" if plan.branch else "")
         content.append(label(address, "subtle"))
@@ -2257,6 +2399,62 @@ class EngineApp(Gtk.Application):
         command = Gtk.Entry(placeholder_text="Leave it empty to download only")
         command.update_property([Gtk.AccessibleProperty.LABEL], ["Build command"])
         content.append(command)
+        server, chats, closed, turn = [], [], [], [0]
+        help_area, who = self.helper("check this command against the engine's guide", lambda *found: (server.append(found), ask()))
+        content.append(help_area)
+        advice = label("")
+        advice.set_wrap(True)
+        advice.set_wrap_mode(2)
+        advice.set_max_width_chars(74)
+        advice.set_selectable(True)
+        advice.set_valign(Gtk.Align.START)
+        advice.set_visible(False)
+        content.append(advice)
+        other = [""]
+        use = button("Use the model's command", lambda: (command.set_text(other[0]), use.set_visible(False)))
+        use.set_halign(Gtk.Align.START)
+        use.set_visible(False)
+        content.append(use)
+
+        def told(number, text, mine="", done=""):
+            """Show what the model wrote, unless something else was asked since."""
+            if not closed and number == turn[0]:
+                advice.set_text(text + (f"\n\nIts command:\n{mine}" if mine else ""))
+                advice.set_visible(bool(text))
+                other[0] = mine
+                use.set_visible(bool(mine))
+                if done:
+                    who.set_text(done)
+            return False
+
+        def ask():
+            """Let the model compare the command with the engine's guide. Hangs up on a question that is still open."""
+            if not server or closed:
+                return
+            (key, port), name = server[0], profile(server[0][0])[0]
+            for chat in chats:
+                chat.cancel()
+            chats[:] = [chat := engine_review.Chat(port)]
+            turn[0] += 1
+            number, now, makers = turn[0], proposed[0], gpu_makers()
+            found = engine_build.tools(plan, backend(), folder.get_text().strip() or "/")
+            prompts = [engine_build.for_model(plan, backend(), found, now, makers, limit) for limit in engine_review.LIMITS]
+            told(number, "", done=f"{name} is reading the engine's guide. You need not wait for it.")
+
+            def run():
+                try:
+                    text, wanted = engine_build.advised(engine_review.ask_patiently(
+                        chat, prompts, lambda text: GLib.idle_add(told, number, text)))
+                    GLib.idle_add(told, number, text, "" if wanted == now else wanted, f"Advice from {name}. It can be wrong; the choice is yours.")
+                except Exception as exc:  # whatever a server answers, the user can still decide
+                    GLib.idle_add(told, number, "", "", f"No advice from {name}: {exc}")
+            threading.Thread(target=run, daemon=True).start()
+
+        def close(_):
+            closed.append(True)
+            for chat in chats:  # so the model does not write on for nobody
+                chat.cancel()
+        dialog.connect("destroy", close)
         notes = []
         if not plan.kind:
             notes.append("The app does not know how this one is built. "
@@ -2266,16 +2464,18 @@ class EngineApp(Gtk.Application):
             notes.append(f"It also has {' and '.join(n for n in plan.setup if n.endswith('.sh'))}. Its guide on GitHub may ask for that instead.")
         elif not plan.backends and plan.kind == "cmake":
             notes.append("Its guide on GitHub may name options for your graphics card. Add them to the command.")
-        notes.append("Building runs code from this repository with your user's rights. Go on only if you trust it.")
         for text in notes:
             note = label(text, "subtle")
             note.set_wrap(True)
             note.set_max_width_chars(74)
             content.append(note)
-        page = button("Open its GitHub page", lambda: self.open_page(address), "quiet")
-        page.set_halign(Gtk.Align.START)
-        content.append(page)
-        content.append(error)
+        site = button("Open its GitHub page", lambda: self.open_page(address), "quiet")
+        site.set_halign(Gtk.Align.START)
+        content.append(site)
+        show = Gtk.CheckButton(label="Open the engine's folder when it is done")
+        foot.append(show)
+        foot.append(label("Building runs code from this repository with your user's rights. Go on only if you trust it.", "subtle"))
+        foot.append(error)
         proposed = [""]
 
         def backend():
@@ -2322,6 +2522,7 @@ class EngineApp(Gtk.Application):
                 proposed[0] = engine_build.command(plan, backend())
                 command.set_text(proposed[0])
             check()
+            ask()
         command.connect("changed", show_action)
         if picker:
             picker.connect("notify::selected", propose)
@@ -2338,7 +2539,7 @@ class EngineApp(Gtk.Application):
                     raise ValueError("An engine is being built there already.")
                 taken = {name.lower() for name in (*engine_names(), OTHER, *(item["name"] for item in self.builds.values()))}
                 name = next(name for name in (plan.name, *(f"{plan.name} {n}" for n in range(2, 99))) if name.lower() not in taken)
-                job, script = engine_build.begin(name, address, plan.branch, path, build, build != proposed[0])
+                job, script = engine_build.begin(name, address, plan.branch, path, build, build != proposed[0], show.get_active())
                 try:
                     subprocess.Popen(engine_process.in_terminal(shutil.which, f"Build {name}", Path.home(), script), start_new_session=True)
                 except OSError:
@@ -2381,7 +2582,9 @@ class EngineApp(Gtk.Application):
 
         def add():
             try:
-                saved = save_engine(None, name, folder, None, None, item["repo"])
+                with tempfile.TemporaryDirectory(prefix="tokenburner-") as temp:
+                    icon = engine_icon.find(folder, engine_update.github(item["repo"])[0].rsplit("/", 1)[1], temp)
+                    saved = save_engine(None, name, folder, icon or None, None, item["repo"])
                 if item["own"]:
                     edit_categories(lambda categories, _: categories[saved].update(build=item["build"]))
             except (OSError, ValueError, GLib.Error) as exc:
@@ -2389,9 +2592,11 @@ class EngineApp(Gtk.Application):
                 return
             self.selected = saved
             self.refresh(force=True)
+            if item["show"]:
+                self.open_folder(folder)
             GLib.timeout_add(200, lambda: self.chosen and self.chosen.grab_focus() and False)  # scrolls the list to it
             self.status.set_text(f"{saved} is {'built' if item['build'] else 'downloaded'} and in the list. It is in {folder}.\n"
-                                 "Next, import a launcher: a Bash script that starts it with a model.")
+                                 + ("Its icon comes from the repository; Edit engine… changes it. " if icon else "") + "Next, import a launcher: a Bash script that starts it with a model.")
         if state == "done":
             add()
             return

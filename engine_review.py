@@ -150,14 +150,19 @@ QUESTION = "What is 17 + 25? Answer with the number only."
 
 def test_question(port, patience=600):
     """Ask an engine something easy. Returns its answer and whether that is right."""
+    answer = ask_patiently(Chat(port), [QUESTION], lambda _: None, patience)
+    return answer, bool(re.search(r"(?<!\d)42(?!\d)", answer))
+
+
+def ask_patiently(chat, prompts, progress, patience=600):
+    """chat.ask(), also for an engine that is not ready yet."""
     end = time.monotonic() + patience
     while True:
         try:
-            answer = Chat(port).ask([QUESTION], lambda _: None)
-            return answer, bool(re.search(r"(?<!\d)42(?!\d)", answer))
+            return chat.ask(prompts, progress)
         except (OSError, RuntimeError, http.client.HTTPException) as exc:
             # Some engines open their port while they still load the model.
-            if not ("refused: 503" in str(exc) or isinstance(exc, ConnectionError)) or time.monotonic() > end:
+            if chat.cancelled or not ("refused: 503" in str(exc) or isinstance(exc, ConnectionError)) or time.monotonic() > end:
                 raise
         time.sleep(3)
 
