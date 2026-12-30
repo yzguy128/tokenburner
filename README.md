@@ -11,7 +11,17 @@ For Linux, with AMD and NVIDIA cards.</p>
 
 <p align="center"><sub>The pictures show example engines and models.</sub></p>
 
-## ✨ New in 1.4
+## ✨ New in 1.5
+
+| | |
+|---|---|
+| 📝 **Your first launcher, written for you** | Choose a model, and the app writes the script for llama.cpp or vLLM. For other engines your running model can try, from the engine's guide. |
+| 💡 **Errors in plain words** | If a launcher the app wrote fails, its terminal stays open and names the likely cause. |
+| 🔨 **Build commands found for you** | The app recognizes how you built an engine. If it can't, your running model looks in the guide, and the app fits in your own build folder. |
+| 🎛️ **Every graphics card** | Memory bars for 4, 6, 8 or more cards, in a window of the same size. |
+| 📁 **Folder icons** | Open an engine's folder from the sidebar or its page, for example to be sure before you delete it yourself. |
+
+### New in 1.4
 
 | | |
 |---|---|
@@ -20,7 +30,6 @@ For Linux, with AMD and NVIDIA cards.</p>
 | 🏠 **Default model** | Try another model; when nobody uses it any more, your everyday model comes back. |
 | 🤖 **Your own model helps** | It reads build guides and new commits for you. None running? Start a favorite right there. |
 | 🎴 **A richer running card** | Graphics cards, slots, port and context length at a glance. |
-| 📁 **Folder icons** | Open an engine's folder from the sidebar or its page, for example to be sure before you delete it yourself. |
 | 🪶 **Lighter** | About 40 MB of memory, where 1.3 took 93 to 119 MB. |
 
 ### 🐙 From a GitHub link to a built engine
@@ -65,6 +74,8 @@ Tokenburner puts all of that in one window. You keep your own engines and script
   For the others, the app shows the number it finds in the script.
 - **Your first launcher, written for you.** Choose a model that is on your computer, and the app writes the script for llama.cpp or vLLM.
   For other engines a running model looks in the engine's guide. You see the script before it is saved.
+- **Errors in plain words.** If a launcher that the app wrote fails, its terminal stays open and names the likely cause, like a port in use,
+  too little memory or a model that the engine cannot read.
 - **Sorted for you.** Import a launcher on an engine's page. If the script starts another engine in your list, the app
   tells you and puts it there instead.
 
@@ -72,7 +83,8 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 
 - **The running engine at a glance.** Its card shows the graphics cards, slots, port and the context length it was started with.
 - **GPU layout at a glance.** Red cards for AMD, green for NVIDIA; `||` means tensor parallel and `+` means layer split.
-- **Live memory.** System RAM, and the memory of every graphics card.
+- **Live memory.** System RAM, and the memory of every graphics card, also with 4, 6, 8 or more.
+- **Folder icons.** A click opens the folder an engine is in.
 - **Labels.** A broken chain marks models labelled as uncensored, a magnifying glass with a cut chain those labelled as abliterated.
 - **Web pages when there are any.** Open appears once the engine's port serves a web page. Name a monitor page for an engine,
   such as `/metrics` or a Grafana address, and a Monitor button appears next to the running engine when that page answers.
@@ -86,6 +98,8 @@ Tokenburner puts all of that in one window. You keep your own engines and script
   terminal and adds it to the list, with the icon from its repository. The model you are running reads the engine's guide and
   checks the build command. It knows CMake projects like llama.cpp and Rust projects; for others, enter the command from
   their guide.
+- **Build commands found for you.** The app recognizes how you built an engine and fills in the command. If it can't, it links to the
+  engine's GitHub page, and your running model looks for the command in the guide. You decide whether to use it.
 - **Update notices.** Give an engine its GitHub address and the app lists new commits.
 - **Updates with advice from your own model.** The model you are running compares the new commits with your local changes
   and launchers. If none is running, start a favorite right there. Then you choose: pull only, pull and rebuild, or leave it. Nothing is sent to an online AI.
