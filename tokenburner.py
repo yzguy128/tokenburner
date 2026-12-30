@@ -21,7 +21,7 @@ if OWN_DRAWING:
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk
 
 import app_release
 import engine_load
@@ -624,6 +624,9 @@ headerbar {background:#202122; color:#edf0f1; border-bottom:1px solid #292e30;}
 .panel button.rename {padding:2px; min-height:0; min-width:0; color:#6d787d;}
 .panel button.rename:hover {color:#edf0f1;}
 .panel entry.name {min-height:26px; padding:0 8px; font-weight:bold;}
+.panel button.default {border:1px solid #2a3134; border-left:3px solid #2a3134; border-radius:4px; padding:7px 10px;}
+.panel button.default.live {border-left-color:#ff8745;}
+.panel button.default.live image, .panel button.default.live .commit {color:#ff995e;}
 .panel button.small {padding:1px 6px; min-height:0; font-size:12px; color:#ff995e;}
 .panel button.star {padding:4px; margin:0 -6px; min-height:0; min-width:0; color:#7f8a8f;}
 .panel button.star:hover {background:#30383b; color:#edf0f1;}
@@ -813,7 +816,7 @@ class EngineApp(Gtk.Application):
         provider.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider, 700)
         self.window = Gtk.ApplicationWindow(application=self, title=APP_NAME,
-                                            default_width=1040, default_height=750)
+                                            default_width=1040, default_height=780)
         self.window.connect("close-request", lambda *_: self.busy)
         self.panel = box(classes="panel")
         self.window.set_child(self.panel)
@@ -826,20 +829,37 @@ class EngineApp(Gtk.Application):
         side.append(self.top)
         side.append(label("LOCAL ENGINES", "eyebrow"))
         self.nav = box(True, 4)
-        self.nav.set_vexpand(True)
-        side.append(self.nav)
+        engines = Gtk.ScrolledWindow(vexpand=True, min_content_height=120)
+        engines.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        engines.set_child(self.nav)
+        side.append(engines)
         self.release = button("", self.show_release_notes, "release")
         self.release.set_visible(False)
         side.append(self.release)
         side.append(button("Add engine…", self.edit_engine))
-        self.default = button("Default model…", self.choose_fallback, "quiet")
+        self.default = button("", self.choose_fallback, "nav default")
+        line = box(gap=10)
+        sign = Gtk.Image.new_from_icon_name("go-home-symbolic")
+        sign.set_pixel_size(16)
+        line.append(sign)
+        names = box(True, 1)
+        names.set_hexpand(True)
+        self.default_name, self.default_state = label("Default model…"), label("", "commit")
+        for text in self.default_name, self.default_state:
+            text.set_ellipsize(3)
+            text.set_max_width_chars(12)  # it fills the sidebar, but does not widen it
+            names.append(text)
+        line.append(names)
+        self.default.set_child(line)
         side.append(self.default)
         side.append(label("STORAGE", "eyebrow"))
         self.storage = Gtk.ProgressBar()
         side.append(self.storage)
-        self.space = label("", "subtle metric")
-        side.append(self.space)
-        side.append(label(f"Version {app_release.VERSION}", "subtle metric"))
+        self.space = label("", "subtle metric", True)
+        line = box()
+        line.append(self.space)
+        line.append(label(f"Version {app_release.VERSION}", "subtle metric"))
+        side.append(line)
         main = box(True, 17, 24)
         main.set_hexpand(True)
         self.panel.append(main)
@@ -959,6 +979,7 @@ class EngineApp(Gtk.Application):
                     if field.get_text() != text:
                         field.set_text(text)
                         field.set_visible(bool(text))
+        self.show_fallback()
         self.return_to_default()
         return False
 
@@ -1029,10 +1050,20 @@ class EngineApp(Gtk.Application):
         about.set_max_width_chars(56)
         content.append(about)
         keys = sorted(IMPORTS, key=lambda key: (key not in STARRED, group_order(family(key)), profile(key)))
-        picker = Gtk.DropDown.new_from_strings(["Off", *("  ·  ".join((family(key), *profile(key))) for key in keys)])
+        if not keys:
+            self.status.set_text("Import a launcher first, then choose it as the default model.")
+            dialog.destroy()
+            return
+        first = box(gap=10)
+        first.append(label("Return to the default model", expand=True))
+        switch = Gtk.Switch(active=self.fallback[0] in keys, valign=Gtk.Align.CENTER)
+        switch.update_property([Gtk.AccessibleProperty.LABEL], ["Return to the default model"])
+        first.append(switch)
+        content.append(first)
+        picker = Gtk.DropDown.new_from_strings([("★  " if key in STARRED else "") + "  ·  ".join((family(key), *profile(key))) for key in keys])
         picker.update_property([Gtk.AccessibleProperty.LABEL], ["Default model"])
-        if self.fallback[0] in keys:
-            picker.set_selected(keys.index(self.fallback[0]) + 1)
+        likely = [self.fallback[0], *favorites(), *self.running]  # a first proposal; nothing is on before Save
+        picker.set_selected(next(keys.index(key) for key in (*likely, *keys) if key in keys))
         content.append(picker)
         line = box(gap=10)
         line.append(label("Return after"))
@@ -1042,14 +1073,14 @@ class EngineApp(Gtk.Application):
         line.append(minutes)
         line.append(label("minutes without a chat"))
         content.append(line)
-        picker.connect("notify::selected", lambda *_: line.set_sensitive(picker.get_selected() > 0))
-        line.set_sensitive(picker.get_selected() > 0)
+        for part in picker, line:
+            switch.bind_property("active", part, "sensitive", GObject.BindingFlags.SYNC_CREATE)
         content.append(error)
 
         def response(_, result):
             if result == Gtk.ResponseType.OK:
                 minutes.update()
-                chosen = keys[picker.get_selected() - 1] if picker.get_selected() else "", minutes.get_value_as_int()
+                chosen = keys[picker.get_selected()] if switch.get_active() else "", minutes.get_value_as_int()
                 try:
                     save_fallback(*chosen)
                 except OSError as exc:
@@ -1062,11 +1093,35 @@ class EngineApp(Gtk.Application):
         dialog.connect("response", response)
         dialog.present()
 
+    def fallback_state(self):
+        """(what the return to the default model does now, whether it is at work)"""
+        key, minutes = self.fallback
+        if key not in IMPORTS:
+            return "Off", False
+        if not available(key):
+            return "Default · script is missing", False
+        if key in self.running:
+            return "Default · running", True
+        if not self.running:
+            return f"Default · after {minutes} min idle", True
+        entries = [(name, item.pid) for name, item in self.running.items()]
+        watches = [self.watches.get(entry) for entry in entries]
+        if any(entry in self.stay for entry in entries):
+            return "Default · paused by Stay", False
+        if any(watch and not watch.page and watch.tries > 3 for watch in watches):
+            return "Default · cannot see chats", False
+        if any(watch and watch.load and watch.load.busy + watch.load.waiting for watch in watches):
+            return "Default · waits for a chat", True
+        left = minutes * 60 - min(watch.idle() if watch else 0 for watch in watches)
+        return f"Default · returns in {max(1, round(left / 60))} min", True
+
     def show_fallback(self):
         key, minutes = self.fallback
         on = key in IMPORTS
-        self.default.set_label(f"Default: {profile(key)[0]}" if on else "Default model…")
-        self.default.get_child().set_ellipsize(3)
+        state, live = self.fallback_state()
+        self.default_name.set_text(profile(key)[0] if on else "Default model…")
+        self.default_state.set_text(state)
+        (self.default.add_css_class if live else self.default.remove_css_class)("live")
         self.default.set_tooltip_text(f"Returns to {describe(key)} after {minutes} minutes without a chat" if on else
                                       "Choose a model the app goes back to when another one is idle")
 

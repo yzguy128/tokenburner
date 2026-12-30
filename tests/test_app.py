@@ -242,6 +242,28 @@ class AppTests(unittest.TestCase):
         watch.stuck, watch.page, watch.tries = (lambda: 0), None, 5
         self.assertIn("does not tell", panel.return_text(now, panel.running[now]))
 
+    def test_state_of_the_return(self):
+        panel, default, now, watch = self.returning(600)
+        def state():
+            return app.EngineApp.fallback_state(panel)
+        watch.load = Load(1, 0, 0, "")
+        self.assertEqual(state(), ("Default · returns in 20 min", True))
+        watch.load = Load(1, 1, 0, "")
+        self.assertEqual(state(), ("Default · waits for a chat", True))
+        panel.stay.add((now, 9))
+        self.assertEqual(state(), ("Default · paused by Stay", False))
+        panel.stay.clear()
+        watch.page, watch.load, watch.tries = None, None, 4
+        self.assertEqual(state(), ("Default · cannot see chats", False))
+        panel.running = {default: Running(default, 10, 8001, (10,))}
+        self.assertEqual(state(), ("Default · running", True))
+        panel.running = {}
+        self.assertEqual(state(), ("Default · after 30 min idle", True))
+        Path(default).unlink()
+        self.assertFalse(state()[1])
+        panel.fallback = "", 30
+        self.assertEqual(state(), ("Off", False))
+
     def test_default_model_is_saved_and_a_damaged_file_turns_it_off(self):
         with patch.object(app, "FALLBACK_FILE", self.root / "default.json"):
             self.assertEqual(app.load_fallback(), ("", 30))

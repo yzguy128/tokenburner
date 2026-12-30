@@ -22,7 +22,8 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 - **Favorites.** Click the star next to a model. Your favorites of all engines get a page of their own, which opens first,
   so the model you use most is one click away.
 - **Default model.** Choose the model you use every day. When another one is running and nobody uses it for 30 minutes, or the time you set,
-  the app starts your default model again. **Stay** keeps the other one on. It is off until you choose a model.
+  the app starts your default model again. **Stay** keeps the other one on. The card in the
+  sidebar shows what it does right now. It is off until you turn it on.
 - **Light.** About 40 MB of memory, no graphics memory, and under 2% of one processor core while an engine runs.
 - **Sorted for you.** Import a launcher on an engine's page. If the script starts another engine in your list, the app
   tells you and puts it there instead.
