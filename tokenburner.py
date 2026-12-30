@@ -1734,8 +1734,17 @@ class EngineApp(Gtk.Application):
             self.server.append(self.running_row(key, item))
         if not running:
             info = box(True, 4, 16)
-            info.append(label("Starting engine…" if self.pending[0] else "No engine running", "strong"))
-            info.append(label(profile(self.pending[0])[0] if self.pending[0] else "Start one from the list below.", "subtle"))
+            title, text = "No engine running", "Start one from the list below."
+            if self.pending[0]:
+                title, text = "Starting engine…", profile(self.pending[0])[0]
+            elif not IMPORTS:  # one may run, but only those of imported launchers are noticed
+                title, text = "No running engine detected", (
+                    "Do you have one running already? Add that engine and import its launcher by hand first.\n"
+                    "Then Tokenburner can help you add more engines and install future updates.")
+            info.append(label(title, "strong"))
+            text = label(text, "subtle")
+            text.set_wrap(True)
+            info.append(text)
             self.server.append(info)
         self.render()
         return True
