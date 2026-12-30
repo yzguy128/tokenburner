@@ -172,6 +172,18 @@ class BuildTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, why):
                 eb.check_folder(folder)
 
+    def test_model_suggests_a_command_for_an_installed_engine(self):
+        (self.dev / "README.md").write_text("## Building\nrun ./setup.sh --rocm\n")
+        sh(self.dev, "add", ".")
+        sh(self.dev, "commit", "-q", "-m", "guide")
+        asked = []
+
+        def ask(prompts):
+            asked.extend(prompts)
+            return "Yes.\nCOMMAND: ./setup.sh --rocm"
+        self.assertEqual(eb.suggest(eb.Source("Fast", self.dev, URL), "HEAD", [], ask), "./setup.sh --rocm")
+        self.assertIn("run ./setup.sh --rocm", asked[0])
+
     def test_address_is_checked_first(self):
         for address in ("", "https://gitlab.com/a/b", "--upload-pack=x"):
             with self.assertRaises(ValueError):

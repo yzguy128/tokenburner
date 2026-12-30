@@ -142,14 +142,28 @@ def build_command(folder, launchers=()):
         except OSError:
             continue
     modules = "git submodule update --init --recursive && " if (folder / ".gitmodules").exists() else ""
-    built = sorted(cache.parent for cache in folder.glob("*/CMakeCache.txt")
-                   if f"CMAKE_HOME_DIRECTORY:INTERNAL={folder.resolve()}\n" in cache.read_text(errors="replace"))
-    if built:  # the one the launchers use, or the first
+    root, built = folder.resolve(), []
+    for cache in folder.glob("*/CMakeCache.txt"):
+        home = re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$", cache.read_text(errors="replace"), re.M)
+        if home and Path(home[1]).is_relative_to(root):  # not one of a folder that was moved or copied
+            built.append((len(Path(home[1]).parts), cache.parent))
+    if built:  # the one the launchers use, or the first of those whose code is nearest to the top: the others are parts of it
+        built = [build for _, build in sorted(built)]
         used = next((b for b in built if f"{folder.name}/{b.name}/" in text), built[0])
         return f"{modules}cmake --build {shlex.quote(used.name)} --config Release --parallel {jobs()}"
     if (folder / "Cargo.toml").exists() and (folder / "target/release").exists():
         return f"{modules}cargo build --release"
     return ""
+
+
+def no_build_command(folder):
+    """Why build_command() has nothing to suggest."""
+    folder = Path(folder)
+    if any((folder / name).exists() for name in ("CMakeLists.txt", "Cargo.toml")):
+        return "Left empty: this engine was not built in this folder yet, so the app does not know with which options."
+    own = [name for name in ("setup.sh", "build.sh", "install.sh", "Makefile") if (folder / name).is_file()]
+    return "Left empty: the app does not know how this engine is built." + (
+        f" It has {' and '.join(own)}; its guide on GitHub tells more." if own else " Its guide on GitHub tells more.")
 
 
 def update(source, commit, launchers=()):
