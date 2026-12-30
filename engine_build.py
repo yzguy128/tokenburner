@@ -1,0 +1,310 @@
+"""Get an engine from GitHub: read how it is built, look for the tools it needs, and build it in a terminal.
+
+look() only reads the repository. Nothing of it runs before the user has seen the command and started the build.
+"""
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import engine_update
+from engine_update import Source, git
+
+JOBS = engine_update.TRACKERS.with_name("builds")  # one file for each build that the app has not dealt with yet
+ROOM = 10  # GB of free disk space below which a build is likely to fail
+BACKENDS = {"hip": "ROCm (AMD)", "cuda": "CUDA (NVIDIA)", "vulkan": "Vulkan (AMD and NVIDIA)", "cpu": "No graphics card, processor only"}
+
+# Name of a tool -> its packages for apt, dnf and pacman, or a page that tells how to install it.
+PACKAGES = {
+    "git": ("git", "git", "git"),
+    "cmake": ("cmake", "cmake", "cmake"),
+    "compiler": ("build-essential", "gcc gcc-c++ make", "base-devel"),
+    "vulkan": ("libvulkan-dev", "vulkan-loader-devel vulkan-headers", "vulkan-icd-loader vulkan-headers"),
+    "glslc": ("glslc", "glslc", "shaderc"),
+    "python3": ("python3", "python3", "python"),
+    "cargo": "https://rustup.rs",
+    "hip": "https://rocm.docs.amd.com/projects/install-on-linux/en/latest/",
+    "hipblas": "https://rocm.docs.amd.com/projects/install-on-linux/en/latest/",
+    "cuda": "https://developer.nvidia.com/cuda-downloads",
+}
+INSTALLERS = (("apt", "sudo apt install"), ("dnf", "sudo dnf install"), ("pacman", "sudo pacman -S"))
+
+
+@dataclass(frozen=True)
+class Plan:
+    """What the files of a repository tell about building it."""
+    url: str
+    branch: str
+    name: str
+    kind: str         # "cmake", "cargo" or "" if the app does not know this way of building
+    backends: tuple   # keys of BACKENDS it can be built for; empty if it has no such choice
+    cmake: tuple      # the CMake version it asks for, like (3, 18)
+    glslc: bool       # its Vulkan part needs the program glslc
+    modules: bool     # it has git submodules
+    setup: tuple      # its own setup files, for a kind the app does not know
+
+
+@dataclass(frozen=True)
+class Tool:
+    label: str
+    found: bool
+    package: str      # key of PACKAGES, or ""
+    note: str = ""
+
+
+def look(address):
+    """The Plan for a GitHub address. Loads the list of files and a few of them; runs nothing."""
+    if not (found := engine_update.github(address)):
+        raise ValueError("Enter the engine's GitHub address, like https://github.com/ggml-org/llama.cpp")
+    url, branch = found
+    with tempfile.TemporaryDirectory(prefix="tokenburner-") as place:
+        source = Source("", Path(place), url)
+        try:
+            git(source, "clone", "--quiet", "--depth=1", "--filter=blob:none", "--no-checkout",
+                *(("--branch", branch) if branch else ()), "--", url, place, timeout=60)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("GitHub did not answer in time. Try again.") from exc
+        except RuntimeError as exc:
+            raise RuntimeError(f"Could not read {url}" + (f", branch {branch}" if branch else "")
+                               + f". Check the address and the connection.\n{exc}") from exc
+
+        def read(name):
+            done = git(source, "show", f"HEAD:{name}", check=False)
+            return done.stdout if not done.returncode else ""
+        names = set(git(source, "ls-tree", "--name-only", "-z", "HEAD").split("\0"))
+        return plan(url, branch, names, read)
+
+
+def plan(url, branch, names, read):
+    """names: files and folders at the top. read(path): the text of a file, or ""."""
+    kind = "cmake" if "CMakeLists.txt" in names else "cargo" if "Cargo.toml" in names else ""
+    backends, version, glslc = (), (), False
+    if kind == "cmake":
+        top, ggml = read("CMakeLists.txt"), read("ggml/CMakeLists.txt")
+        both = top + ggml
+        # A ggml that is a submodule is not here to be read; it knows all three.
+        borrowed = ".gitmodules" in names and re.search(r"path\s*=\s*\S*(ggml|llama\.cpp)\s*$", read(".gitmodules"), re.M)
+        backends = tuple(key for key in ("hip", "cuda", "vulkan") if borrowed or re.search(rf"option\(\s*GGML_{key.upper()}\s", both))
+        backends += ("cpu",) if backends else ()
+        asked = re.search(r"^\s*cmake_minimum_required\s*\(\s*VERSION\s+(\d+)\.(\d+)", top, re.M | re.I)
+        version = (int(asked[1]), int(asked[2])) if asked else ()
+        glslc = "vulkan" in backends and "glslc" in read("ggml/src/ggml-vulkan/CMakeLists.txt")
+    if kind == "cmake" and not backends and {"setup.py", "pyproject.toml"} <= names:
+        kind = ""  # a Python package; pip runs CMake for its parts
+    setup = tuple(sorted(name for name in names if name in ("setup.sh", "install.sh", "build.sh", "Makefile", "pyproject.toml", "setup.py")))
+    return Plan(url, branch, url.rsplit("/", 1)[1], kind, backends, version, glslc, ".gitmodules" in names, setup)
+
+
+def rocm():
+    """The folder ROCm is in, or None."""
+    program = shutil.which("hipconfig")
+    places = (os.environ.get("ROCM_PATH"), "/opt/rocm", program and Path(os.path.realpath(program)).parents[1])
+    return next((Path(place) for place in places if place and (Path(place) / "bin/hipconfig").is_file()), None)
+
+
+def nvcc():
+    return shutil.which("nvcc") or next((str(p) for p in (Path("/usr/local/cuda/bin/nvcc"), Path("/opt/cuda/bin/nvcc")) if p.is_file()), None)
+
+
+def amd_targets(nodes=Path("/sys/class/kfd/kfd/topology/nodes"), drm=Path("/sys/class/drm")):
+    """Names like gfx1100 of the AMD graphics cards. Graphics built into the processor are left out if there is a card."""
+    cards, inside = set(), set()
+    for file in nodes.glob("*/properties"):
+        try:
+            values = dict(line.split() for line in file.read_text().splitlines() if len(line.split()) == 2)
+            number = int(values.get("gfx_target_version", 0))
+            memory = int((drm / f"renderD{values.get('drm_render_minor')}/device/mem_info_vram_total").read_text()) if number else 0
+        except (OSError, ValueError, TypeError):
+            continue
+        if number:
+            (cards if memory > 4 * 2**30 else inside).add(f"gfx{number // 10000}{number // 100 % 100:x}{number % 100:x}")
+    return sorted(cards or inside)
+
+
+def best_backend(plan, makers):
+    """The kit made for this computer's cards if it is installed, else Vulkan. makers: like ["nvidia", "amd"]."""
+    wishes = [key for key, maker, there in (("cuda", "nvidia", nvcc()), ("hip", "amd", rocm())) if maker in makers and there]
+    return next((key for key in (*wishes, *(("vulkan",) if makers else ()), "cpu") if key in plan.backends), "")
+
+
+def command(plan, backend=""):
+    """The Bash command that builds it in its folder, or "" if the app does not know how."""
+    modules = "git submodule update --init --recursive && " if plan.modules else ""
+    if plan.kind == "cargo":
+        return modules + "cargo build --release"
+    if plan.kind != "cmake":
+        return ""
+    before, options = "", "-DCMAKE_BUILD_TYPE=Release"
+    if backend == "hip":
+        folder = shlex.quote(str(rocm() or "/opt/rocm"))
+        before = f'HIPCXX="$({folder}/bin/hipconfig -l)/clang" HIP_PATH="$({folder}/bin/hipconfig -R)" '
+        options += " -DGGML_HIP=ON"
+        if targets := amd_targets():
+            options += " -DGPU_TARGETS=" + shlex.quote(";".join(targets))
+    elif backend == "cuda":
+        options += " -DGGML_CUDA=ON"
+        if not shutil.which("nvcc") and nvcc():
+            options += f" -DCMAKE_CUDA_COMPILER={shlex.quote(nvcc())}"
+    elif backend == "vulkan":
+        options += " -DGGML_VULKAN=ON"
+    return f"{modules}{before}cmake -S . -B build {options} && cmake --build build --config Release --parallel {engine_update.jobs()}"
+
+
+def header(name):
+    """Whether a C header is installed where compilers look, or in a Vulkan SDK."""
+    folders = ["/usr/include", "/usr/local/include", os.environ.get("VULKAN_SDK", "") and os.environ["VULKAN_SDK"] + "/include"]
+    return any(folder and (Path(folder) / name).is_file() for folder in folders)
+
+
+def cmake_version():
+    try:
+        text = subprocess.run(["cmake", "--version"], capture_output=True, text=True, timeout=10).stdout
+        found = re.search(r"version (\d+)\.(\d+)", text)
+        return (int(found[1]), int(found[2])) if found else ()
+    except (OSError, subprocess.SubprocessError):
+        return ()
+
+
+def tools(plan, backend, folder):
+    """[Tool] that the build needs, with what was found on this computer."""
+    which = shutil.which
+    found = [Tool("Git", bool(which("git")), "git")]
+    compiler = Tool("C++ compiler", bool(which("c++") or which("g++") or which("clang++")) and bool(which("make") or which("ninja")), "compiler")
+    if plan.kind == "cmake":
+        have, need = cmake_version(), max(plan.cmake, (3, 21) if backend == "hip" else ())
+        number = ".".join(map(str, need))
+        found += [Tool("CMake" + (f" {number} or newer" if need else ""), bool(have) and have >= need, "cmake",
+                       f"you have {'.'.join(map(str, have))}" if have and have < need else ""), compiler]
+    elif plan.kind == "cargo":
+        found += [Tool("Rust and Cargo", bool(which("cargo")), "cargo"),
+                  Tool("C compiler, to link", bool(which("cc") or which("gcc") or which("clang")), "compiler")]
+    if backend == "hip":
+        place = rocm()
+        found += [Tool("ROCm developer kit", bool(place), "hip"),
+                  Tool("ROCm libraries hipBLAS and rocBLAS", bool(place) and all(any(
+                      (place / lib / "cmake" / name).is_dir() for lib in ("lib", "lib64")) for name in ("hipblas", "rocblas")), "hipblas")]
+    elif backend == "cuda":
+        found.append(Tool("CUDA Toolkit", bool(nvcc()), "cuda"))
+    elif backend == "vulkan":
+        found.append(Tool("Vulkan developer files", header("vulkan/vulkan.h"), "vulkan"))
+        found.append(Tool("Python 3", bool(which("python3")), "python3"))
+        if plan.glslc:
+            found.append(Tool("Shader compiler glslc", bool(which("glslc")), "glslc"))
+    try:
+        free = shutil.disk_usage(next(p for p in (Path(folder), *Path(folder).parents) if p.is_dir())).free / 1e9
+        found.append(Tool(f"{ROOM} GB of disk space", free >= ROOM, "", f"{free:,.0f} GB free"))
+    except (OSError, StopIteration):
+        pass
+    return found
+
+
+def how_to_install(missing):
+    """(a command that installs what packages exist for or "", {label: page} for the rest)"""
+    names, pages = [], {}
+    number = next((i for i, (program, _) in enumerate(INSTALLERS) if shutil.which(program)), None)
+    for tool in missing:
+        kit = PACKAGES.get(tool.package)
+        if isinstance(kit, str):
+            pages.setdefault(kit, tool.label)
+        elif kit and number is not None:
+            names += kit[number].split()
+    return (f"{INSTALLERS[number][1]} {' '.join(dict.fromkeys(names))}" if names else ""), {label: page for page, label in pages.items()}
+
+
+def check_folder(folder):
+    """The full path of a folder that can take a new engine, or ValueError."""
+    text = folder.strip()
+    if not text:
+        raise ValueError("Choose where to put the engine.")
+    path = Path(os.path.abspath(os.path.expanduser(text)))
+    if "," in str(path) or not str(path).isprintable():
+        raise ValueError("Choose a folder without a comma in its path.")
+    if path.exists() and (not path.is_dir() or any(path.iterdir())):
+        raise ValueError(f"{path} is already there. Choose another folder, or add that one with “On this computer”.")
+    above = next(p for p in path.parents if p.exists())
+    if not above.is_dir() or not os.access(above, os.W_OK | os.X_OK):
+        raise ValueError(f"You may not write in {above}. Choose a folder in your home folder.")
+    inside = next((p for p in path.parents if (p / ".git").exists()), None)
+    if inside:
+        raise ValueError(f"{inside} is a git folder of its own. Choose a place outside it.")
+    return path
+
+
+# $1 job file, $2 Python, $3 this file, $4 address, $5 branch, $6 folder, $7 command
+SCRIPT = '''job=$1; python=$2; self=$3
+"$python" "$self" "$job" start $$ || exit 1
+fail() {
+  "$python" "$self" "$job" "$1"
+  printf '\\n%s\\nThe first line with "error" above usually tells why. The files are in %s\\n' "$2" "$folder"
+  read -rp "Press Enter to close."
+  exit 1
+}
+folder=$6
+printf 'Downloading %s\\n\\n' "$4"
+branch=(); [ -n "$5" ] && branch=(--branch "$5")
+mkdir -p -- "$(dirname -- "$6")" && git clone "${branch[@]}" -- "$4" "$6" || fail download-failed "The download FAILED."
+cd -- "$6" || fail download-failed "The folder is gone."
+if [ -n "$7" ]; then
+  "$python" "$self" "$job" build
+  printf '\\n%s\\n\\n' "$7"
+  nice bash -c "$7" || fail build-failed "The build FAILED."
+fi
+"$python" "$self" "$job" done
+printf '\\nDone. Tokenburner adds the engine to its list.\\n'
+read -rp "Press Enter to close."'''
+STATES = "wait", "start", "build", "done", "download-failed", "build-failed"
+
+
+def begin(name, address, branch, folder, build, own):
+    """Write down a build. Returns its file and the command line for a terminal. own: the user wrote the build command."""
+    JOBS.mkdir(parents=True, exist_ok=True)
+    job = JOBS / f"{time.time_ns()}.json"
+    url = engine_update.github(address)[0]
+    save(job, {"name": name, "repo": address, "folder": str(folder), "build": build, "own": own, "state": "wait", "pid": 0, "since": time.time()})
+    return job, ["bash", "-c", SCRIPT, "build", str(job), sys.executable, os.path.abspath(__file__), url, branch, str(folder), build]
+
+
+def save(job, item):
+    temp = job.with_name(job.name + ".new")
+    temp.write_text(json.dumps(item, indent=2))
+    temp.replace(job)
+
+
+def load(job):
+    """A job, with the state "stopped" if its terminal was closed; None for a damaged file."""
+    try:
+        item = json.loads(job.read_text())
+        if not (all(isinstance(item[key], str) for key in ("name", "repo", "folder", "build")) and item["state"] in STATES
+                and isinstance(item["own"], bool) and type(item["pid"]) is int):
+            return None
+        if item["state"] in ("start", "build") and not alive(item["pid"]) or item["state"] == "wait" and time.time() - item["since"] > 60:
+            again = json.loads(job.read_text())["state"]  # it may have ended just now
+            return {**item, "state": again if again not in ("wait", "start", "build") else "stopped"}
+        return item
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def alive(pid):
+    try:
+        return b"\0build\0" in Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+
+
+def jobs():
+    """{file: job} of the builds that the app has not dealt with."""
+    return {job: item for job in sorted(JOBS.glob("*.json")) if (item := load(job))}
+
+
+if __name__ == "__main__":  # for the terminal in which an engine is built
+    file, state, *number = Path(sys.argv[1]), *sys.argv[2:]
+    current = json.loads(file.read_text())
+    save(file, {**current, "state": state, **({"pid": int(number[0])} if number else {})})

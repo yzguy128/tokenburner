@@ -38,6 +38,10 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 - **GPU layout at a glance.** Red cards for AMD, green for NVIDIA; `||` means tensor parallel and `+` means layer split.
 - **Labels.** A broken chain marks models labelled as uncensored, a magnifying glass with a cut chain those labelled as abliterated.
 - **Live memory.** System RAM, and the memory of up to four graphics cards.
+- **Get an engine from GitHub.** Paste its address. The app reads how it is built, checks for the tools you need and names the
+  command that installs the missing ones. You choose the folder and the graphics card; it downloads and builds the engine in a
+  terminal and adds it to the list. It knows CMake projects like llama.cpp and Rust projects; for others, enter the command from
+  their guide.
 - **Update notices.** Give an engine its GitHub address and the app lists new commits.
 - **Tells you about its own updates.** Once a day it asks GitHub for a newer Tokenburner. See what is new, then let the app
   update and restart itself.
@@ -146,11 +150,12 @@ Set `TOKENBURNER_NO_RELEASE_CHECK=1` to turn the check off.
      -m ~/models/Qwen4-35B-A3B-UD-Q4_K_XL.gguf --port 8080
    ```
 
-2. Choose **Add engine…**, give the engine a name and its folder, and if you like its GitHub address and a logo.
+2. Choose **Add engine…**, then **On this computer**. Give the engine a name and its folder, and if you like its GitHub address
+   and a logo. No engine yet? Choose **From GitHub**, and the app downloads and builds one for you.
    No logo at hand? Pick one of the eight icons that come with the app.
 3. On the engine's page, choose **Import launcher…** and pick the script.
 
-**Only import scripts you trust.** Start runs them with your user's rights.
+**Only import scripts and build engines you trust.** Both run with your user's rights.
 
 ### Several launchers for one model
 

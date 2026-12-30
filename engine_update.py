@@ -122,14 +122,19 @@ def new_commits(source):
                  for entry in text.split("\x02") if entry.strip())
 
 
+def jobs():
+    """How many compilers may run at once."""
+    count = (os.cpu_count() or 4) - 1
+    try:  # each may take 2 GB
+        count = min(count, int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 2**21)
+    except (OSError, TypeError):
+        pass
+    return max(1, count)
+
+
 def build_command(folder, launchers=()):
     """The command that compiles an engine again the way it was built before, or "" if that cannot be told."""
     folder = Path(folder)
-    jobs = os.cpu_count() or 4
-    try:  # a compiler may take 2 GB
-        jobs = min(jobs - 1, int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 2**21)
-    except (OSError, TypeError):
-        pass
     text = ""
     for launcher in launchers:
         try:
@@ -141,7 +146,7 @@ def build_command(folder, launchers=()):
                    if f"CMAKE_HOME_DIRECTORY:INTERNAL={folder.resolve()}\n" in cache.read_text(errors="replace"))
     if built:  # the one the launchers use, or the first
         used = next((b for b in built if f"{folder.name}/{b.name}/" in text), built[0])
-        return f"{modules}cmake --build {shlex.quote(used.name)} --config Release --parallel {max(1, jobs)}"
+        return f"{modules}cmake --build {shlex.quote(used.name)} --config Release --parallel {jobs()}"
     if (folder / "Cargo.toml").exists() and (folder / "target/release").exists():
         return f"{modules}cargo build --release"
     return ""

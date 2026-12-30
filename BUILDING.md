@@ -3,7 +3,8 @@
 Engines like llama.cpp are published as source code: text that people write. Building, or compiling, turns it into a program
 made for your computer and graphics card. It is a few commands in a terminal, and most of the time is spent waiting.
 
-You only need this for Tokenburner's **Pull and rebuild** button. Everything else in the app works without it.
+Tokenburner can do most of this for you: choose **Add engine…**, then **From GitHub**. This page explains what happens there,
+and helps when a build fails or you would rather do it by hand.
 
 - [The words you will meet](#the-words-you-will-meet)
 - [Example: build llama.cpp](#example-build-llamacpp)
@@ -79,7 +80,7 @@ cmake --build build --config Release -j 8
 
 The second command should name your graphics card.
 
-**6. Add it to Tokenburner.** Choose **Add engine…** with the folder `~/llama.cpp` and the address
+**6. Add it to Tokenburner.** Choose **Add engine…**, **On this computer**, with the folder `~/llama.cpp` and the address
 `https://github.com/ggml-org/llama.cpp`. The app remembers nothing about step 3 and does not need to: the choice is stored in the
 `build` folder, so **Pull and rebuild** uses it again.
 

@@ -64,7 +64,7 @@ exec ~/llama.cpp/build/bin/llama-server \
 - Read scripts you did not write before importing them, and do not start a model without asking.
   It can fill the graphics memory and disturb what is running.
 
-The engine comes first: let the user choose **Add engine…** for its name, folder, GitHub address and logo, then
+The engine comes first: let the user choose **Add engine…**, **On this computer**, for its name, folder, GitHub address and logo, then
 **Import launcher…** on that engine's page. To do it for them, close the app first and edit the files in `~/.config/tokenburner`, keeping what is there:
 
 `launchers.json`, absolute paths only, without `~`:

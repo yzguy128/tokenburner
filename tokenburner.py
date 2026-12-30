@@ -24,6 +24,7 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk
 
 import app_release
+import engine_build
 import engine_load
 import engine_page
 import engine_process
@@ -422,6 +423,13 @@ def import_text(path, page):
     return "\n".join(lines)
 
 
+def new_engine_place():
+    """The folder to propose for a new engine: beside the others, if most of them share one."""
+    folders = [str(Path(word).parent) for item in CATEGORIES.values() for word in item["match"] if word.startswith("/")]
+    most = max(folders, key=folders.count, default="")
+    return Path(most) if most and folders.count(most) * 2 >= len(folders) and os.access(most, os.W_OK) else Path.home()
+
+
 def engine_versions(folders):
     """{folder: (short commit, "+" with local edits, title, age)} of the folders that are git clones."""
     found = {}
@@ -624,6 +632,7 @@ headerbar {background:#202122; color:#edf0f1; border-bottom:1px solid #292e30;}
 .panel button.rename {padding:2px; min-height:0; min-width:0; color:#6d787d;}
 .panel button.rename:hover {color:#edf0f1;}
 .panel entry.name {min-height:26px; padding:0 8px; font-weight:bold;}
+.panel button.choice {padding:14px; font-weight:normal;}
 .panel button.default {border:1px solid #2a3134; border-left:3px solid #2a3134; border-radius:4px; padding:7px 10px;}
 .panel button.default.live {border-left-color:#ff8745;}
 .panel button.default.live image, .panel button.default.live .commit {color:#ff995e;}
@@ -798,6 +807,7 @@ class EngineApp(Gtk.Application):
         self.again = False  # start the app again once it has ended
         self.watches = {}  # (launcher, PID) -> engine_load.Watch of a running engine with an open port
         self.fallback = load_fallback()
+        self.builds = {}  # job file -> an engine from GitHub that is being built
         self.stay = set()  # (launcher, PID) that the user keeps although it is idle
         self.return_lines = {}  # launcher -> the line about going back to the default model
         self.read = 0, None, None, None  # when the launchers were read, their files, the stamps of these, what was found
@@ -836,7 +846,7 @@ class EngineApp(Gtk.Application):
         self.release = button("", self.show_release_notes, "release")
         self.release.set_visible(False)
         side.append(self.release)
-        side.append(button("Add engine…", self.edit_engine))
+        side.append(button("Add engine…", self.add_engine))
         self.default = button("", self.choose_fallback, "nav default")
         line = box(gap=10)
         sign = Gtk.Image.new_from_icon_name("go-home-symbolic")
@@ -1587,6 +1597,7 @@ class EngineApp(Gtk.Application):
         self.space.set_text(f"{disk.free / 2**30:,.0f} GiB free")
         if self.busy:
             return True
+        self.watch_builds()
         ports, layouts = self.read_launchers(force)
         running = {item.launcher: item for item in engine_process.running(IMPORTS, ports)}
         if self.pending[0] and (self.pending[0] in running or time.monotonic() > self.pending[1]):
@@ -1701,8 +1712,21 @@ class EngineApp(Gtk.Application):
         for area in self.top, self.nav, self.head, self.news, self.rows:
             clear(area)
         self.stars = {}
+        self.chosen = None
         if starred:
             self.top.append(self.favorites_entry(starred))
+        for item in self.builds.values():
+            line = box(gap=10, pad=10)
+            sign = Gtk.Image.new_from_icon_name("folder-download-symbolic")
+            sign.set_pixel_size(32)
+            line.append(sign)
+            names = box(True, 1)
+            title = label(item["name"])
+            title.set_ellipsize(3)
+            names.append(title)
+            names.append(label("building in its terminal" if item["state"] == "build" else "downloading", "commit"))
+            line.append(names)
+            self.nav.append(line)
         for name, keys in sorted(groups.items(), key=lambda group: group_order(group[0])):
             item = button("", lambda n=name: self.select(n),
                           "nav chosen" if name == self.selected else "nav")
@@ -1734,12 +1758,14 @@ class EngineApp(Gtk.Application):
             line.append(label(str(len(keys)), "subtle metric"))
             item.set_child(line)
             self.nav.append(item)
+            if name == self.selected:
+                self.chosen = item
         if not groups:
             self.head.append(label("No engines yet", "heading"))
             start = box(True, 12, 14)
             start.append(label("Add an engine first. It gets a page of its own, where you import its launchers:\n"
                                "the Bash scripts that each start it with one model.", "subtle"))
-            first = button("Add engine…", self.edit_engine, "go")
+            first = button("Add engine…", self.add_engine, "go")
             first.set_halign(Gtk.Align.START)
             start.append(first)
             self.rows.append(start)
@@ -2114,6 +2140,270 @@ class EngineApp(Gtk.Application):
             self.status.set_text(f"{Path(key).name} is now in {self.selected}.")
         dialog.connect("response", response)
         dialog.present()
+
+    def add_engine(self):
+        """Ask where the engine is: on this computer, or on GitHub."""
+        dialog, content, _ = self.form("Add engine", "")
+        dialog.get_widget_for_response(Gtk.ResponseType.OK).set_visible(False)
+
+        def choice(icon, title, about, action):
+            line = box(gap=14)
+            sign = Gtk.Image.new_from_icon_name(icon)
+            sign.set_pixel_size(28)
+            line.append(sign)
+            words = box(True, 3)
+            words.append(label(title, "strong"))
+            note = label(about, "subtle")
+            note.set_wrap(True)
+            note.set_max_width_chars(48)
+            words.append(note)
+            line.append(words)
+            item = Gtk.Button(child=line)
+            item.add_css_class("choice")
+            item.update_property([Gtk.AccessibleProperty.LABEL], [title])
+
+            def clicked(_):
+                dialog.destroy()
+                action()
+            item.connect("clicked", clicked)
+            content.append(item)
+        choice("folder-symbolic", "On this computer", "Choose the folder of an engine you already have.", self.edit_engine)
+        choice("folder-download-symbolic", "From GitHub",
+               "Paste its address. The app looks at what you need, then downloads and builds it where you want.", self.get_engine)
+        dialog.connect("response", lambda *_: dialog.destroy())
+        dialog.present()
+
+    def get_engine(self, address=""):
+        """Ask for the address of a repository and look at it."""
+        dialog, content, error = self.form("Get an engine from GitHub", "Next")
+        content.append(label("GitHub address", "subtle"))
+        entry = Gtk.Entry(text=address, placeholder_text="https://github.com/ggml-org/llama.cpp", activates_default=True)
+        entry.update_property([Gtk.AccessibleProperty.LABEL], ["GitHub address"])
+        content.append(entry)
+        note = label("Next reads how the engine is built and checks your computer for the tools. Nothing is built or installed yet.", "subtle")
+        note.set_wrap(True)
+        note.set_max_width_chars(56)
+        content.append(note)
+        content.append(error)
+        closed = []
+
+        def shown(plan, problem):
+            if not closed:
+                dialog.set_sensitive(True)
+                error.set_text(problem)
+                if plan:
+                    dialog.destroy()
+                    self.build_engine(plan)
+            return False
+
+        def look(text):
+            try:
+                GLib.idle_add(shown, engine_build.look(text), "")
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                GLib.idle_add(shown, None, str(exc))
+
+        def response(_, result):
+            if result != Gtk.ResponseType.OK:
+                dialog.destroy()
+                return
+            error.set_text("Looking at the repository…")
+            dialog.set_sensitive(False)
+            threading.Thread(target=look, args=(entry.get_text(),), daemon=True).start()
+        dialog.connect("destroy", closed.append)
+        dialog.connect("response", response)
+        dialog.present()
+
+    def build_engine(self, plan):
+        """What a repository needs, where to put it and how it is built. The user decides."""
+        dialog, content, error = self.form(f"Build {plan.name}", "Download and build")
+        dialog.set_default_size(640, -1)
+        go = dialog.get_widget_for_response(Gtk.ResponseType.OK)
+        address = plan.url + (f"/tree/{plan.branch}" if plan.branch else "")
+        content.append(label(address, "subtle"))
+        place = box(gap=8)
+        folder = Gtk.Entry(text=str(new_engine_place() / plan.name), hexpand=True)
+        folder.update_property([Gtk.AccessibleProperty.LABEL], ["Folder for the engine"])
+
+        def choose_folder():
+            chooser = Gtk.FileDialog(title="Choose where to put the engine's folder", accept_label="Select")
+            now = Path(os.path.expanduser(folder.get_text().strip() or "~")).parent
+            chooser.set_initial_folder(Gio.File.new_for_path(str(now if now.is_dir() else Path.home())))
+
+            def chosen(_, result):
+                try:
+                    path = chooser.select_folder_finish(result).get_path()
+                except GLib.Error as exc:
+                    if not exc.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
+                        error.set_text(f"Cannot use this folder: {exc.message}")
+                    return
+                if path:
+                    folder.set_text(str(Path(path) / plan.name))
+            chooser.select_folder(dialog, None, chosen)
+        content.append(label("Put it in", "subtle"))
+        place.append(folder)
+        place.append(button("Choose folder…", choose_folder))
+        content.append(place)
+        picker = None
+        if plan.backends:
+            content.append(label("Build it for", "subtle"))
+            picker = Gtk.DropDown.new_from_strings([engine_build.BACKENDS[key] for key in plan.backends])
+            picker.update_property([Gtk.AccessibleProperty.LABEL], ["Build it for"])
+            picker.set_selected(plan.backends.index(engine_build.best_backend(plan, gpu_makers())))
+            content.append(picker)
+        content.append(label("What it needs", "subtle"))
+        needs = box(True, 4)
+        content.append(needs)
+        content.append(label("Build command, run in the engine's folder", "subtle"))
+        command = Gtk.Entry(placeholder_text="Leave it empty to download only")
+        command.update_property([Gtk.AccessibleProperty.LABEL], ["Build command"])
+        content.append(command)
+        notes = []
+        if not plan.kind:
+            notes.append("The app does not know how this one is built. "
+                         + (f"It has {' and '.join(plan.setup)}. " if plan.setup else "")
+                         + "Read its guide on GitHub, and enter the command it names, or download only.")
+        elif any(name.endswith(".sh") for name in plan.setup):
+            notes.append(f"It also has {' and '.join(n for n in plan.setup if n.endswith('.sh'))}. Its guide on GitHub may ask for that instead.")
+        elif not plan.backends and plan.kind == "cmake":
+            notes.append("Its guide on GitHub may name options for your graphics card. Add them to the command.")
+        notes.append("Building runs code from this repository with your user's rights. Go on only if you trust it.")
+        for text in notes:
+            note = label(text, "subtle")
+            note.set_wrap(True)
+            note.set_max_width_chars(74)
+            content.append(note)
+        page = button("Open its GitHub page", lambda: self.open_page(address), "quiet")
+        page.set_halign(Gtk.Align.START)
+        content.append(page)
+        content.append(error)
+        proposed = [""]
+
+        def backend():
+            return plan.backends[picker.get_selected()] if picker else ""
+
+        def check(*_):
+            """Look for the tools again."""
+            clear(needs)
+            found = engine_build.tools(plan, backend(), folder.get_text().strip() or "/")
+            missing = [tool for tool in found if not tool.found]
+            for tool in found:
+                line = label(f"{'✓' if tool.found else '✗'}  {tool.label}" + (f"  ·  {tool.note}" if tool.note else "")
+                             + ("" if tool.found else "  ·  not enough" if tool.note else "  ·  missing"), "" if tool.found else "accent")
+                needs.append(line)
+            install, pages = engine_build.how_to_install(missing)
+            if install:
+                line = box(gap=8)
+                text = label(install, "commit", True)
+                text.set_selectable(True)
+                text.set_wrap(True)
+                text.set_max_width_chars(60)
+                line.append(text)
+                line.append(button("Copy", lambda: self.window.get_clipboard().set(install), "quiet"))
+                needs.append(line)
+            for name, url in pages.items():
+                item = button(f"How to install: {name}", lambda url=url: self.open_page(url), "quiet")
+                item.set_halign(Gtk.Align.START)
+                needs.append(item)
+            if missing:
+                again = button("Check again", check, "quiet")
+                again.set_halign(Gtk.Align.START)
+                needs.append(again)
+            ready[0] = not missing
+            show_action()
+
+        def show_action(*_):
+            building = command.get_text().strip()
+            go.set_label("Download only" if not building else "Download and build" if ready[0] else "Build anyway")
+        ready = [True]
+
+        def propose(*_):
+            """The command for the chosen graphics card, unless the user wrote one."""
+            if command.get_text() == proposed[0]:
+                proposed[0] = engine_build.command(plan, backend())
+                command.set_text(proposed[0])
+            check()
+        command.connect("changed", show_action)
+        if picker:
+            picker.connect("notify::selected", propose)
+        propose()
+
+        def response(_, result):
+            if result != Gtk.ResponseType.OK:
+                dialog.destroy()
+                return
+            build = command.get_text().strip()
+            try:
+                path = engine_build.check_folder(folder.get_text())
+                if any(item["folder"] == str(path) for item in self.builds.values()):
+                    raise ValueError("An engine is being built there already.")
+                taken = {name.lower() for name in (*engine_names(), OTHER, *(item["name"] for item in self.builds.values()))}
+                name = next(name for name in (plan.name, *(f"{plan.name} {n}" for n in range(2, 99))) if name.lower() not in taken)
+                job, script = engine_build.begin(name, address, plan.branch, path, build, build != proposed[0])
+                try:
+                    subprocess.Popen(engine_process.in_terminal(shutil.which, f"Build {name}", Path.home(), script), start_new_session=True)
+                except OSError:
+                    job.unlink()
+                    raise
+            except (OSError, ValueError) as exc:
+                error.set_text(str(exc))
+                return
+            dialog.destroy()
+            self.watch_builds()
+            self.status.set_text(f"{name} is being {'built' if build else 'downloaded'} in the terminal. "
+                                 "The app adds it to the list when it is done. You can keep using your models.")
+        dialog.connect("response", response)
+        dialog.present()
+
+    def watch_builds(self):
+        """Show the engines that are being built, and add those that are done."""
+        try:
+            found = engine_build.jobs()
+        except OSError:
+            return
+        shown = {job: (item["name"], item["state"]) for job, item in found.items()}
+        changed = shown != {job: (item["name"], item["state"]) for job, item in self.builds.items()}
+        self.builds = found
+        if self.busy or self.editing or any(isinstance(w, Gtk.Dialog) and w.get_visible() for w in Gtk.Window.list_toplevels()):
+            return
+        for job, item in found.items():
+            if item["state"] in ("wait", "start", "build"):
+                continue
+            del self.builds[job]
+            job.unlink(missing_ok=True)
+            self.end_build(item)
+            break  # one window at a time
+        else:
+            if changed:
+                self.render()
+
+    def end_build(self, item):
+        name, folder, state = item["name"], item["folder"], item["state"]
+
+        def add():
+            try:
+                saved = save_engine(None, name, folder, None, None, item["repo"])
+                if item["own"]:
+                    edit_categories(lambda categories, _: categories[saved].update(build=item["build"]))
+            except (OSError, ValueError, GLib.Error) as exc:
+                self.status.set_text(f"Could not add {name}: {exc}\nIt is in {folder}. Add it with Add engine…, On this computer.")
+                return
+            self.selected = saved
+            self.refresh(force=True)
+            GLib.timeout_add(200, lambda: self.chosen and self.chosen.grab_focus() and False)  # scrolls the list to it
+            self.status.set_text(f"{saved} is {'built' if item['build'] else 'downloaded'} and in the list. It is in {folder}.\n"
+                                 "Next, import a launcher: a Bash script that starts it with a model.")
+        if state == "done":
+            add()
+            return
+        self.render()
+        if state == "download-failed" or not Path(folder, ".git").exists():
+            self.status.set_text(f"{name} was not downloaded" + (". The terminal says why." if state != "stopped" else ": its terminal was closed."))
+            return
+        self.ask(f"{name} was not built",
+                 ("The build failed. The first line with “error” in its terminal usually tells why." if state == "build-failed" else
+                  "The terminal was closed before the build was done.")
+                 + f"\n\nThe code is in {folder}. You can add the engine to the list anyway: then Edit engine… and the notices about "
+                 "new commits work, and you can build it there by hand. Nothing is deleted either way.", "Add anyway", add)
 
     def edit_engine(self, old=None, launcher=None):
         """Add an engine category, or edit one that was added before."""

@@ -355,6 +355,19 @@ class AppTests(unittest.TestCase):
             self.assertEqual(len(start.call_args.args[0]) > 4, name == "monitor.py")
         self.assertIsNone(app.dashboard(self.launcher("server --port 1", "b.sh")))
 
+    def test_engine_that_was_built_is_added(self):
+        folder = self.root / "fast"
+        (folder / ".git").mkdir(parents=True)
+        item = {"name": "Fast", "folder": str(folder), "repo": "https://github.com/a/fast", "build": "make x", "own": True, "state": "done"}
+        panel = SimpleNamespace(status=Mock(), refresh=Mock(), render=Mock(), ask=Mock(), selected=None)
+        app.EngineApp.end_build(panel, item)
+        self.assertEqual((panel.selected, app.CATEGORIES["Fast"]["match"], app.CATEGORIES["Fast"]["build"]), ("Fast", [str(folder)], "make x"))
+        app.EngineApp.end_build(panel, {**item, "name": "Other", "state": "build-failed"})
+        self.assertNotIn("Other", app.CATEGORIES)
+        panel.ask.assert_called_once()
+        app.EngineApp.end_build(panel, {**item, "name": "Other", "folder": "/nowhere", "state": "download-failed"})
+        panel.ask.assert_called_once()
+
     def test_monitor_page_of_an_engine(self):
         key = self.launcher("vllm serve x")
         app.save_engine(None, "vLLM", "", None, monitor="/metrics")

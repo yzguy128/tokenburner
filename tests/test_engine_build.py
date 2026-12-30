@@ -1,0 +1,146 @@
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import engine_build as eb  # noqa: E402
+from test_engine_update import sh  # noqa: E402
+
+URL = "https://github.com/a/fast"
+GGML = "option(GGML_CUDA \"x\" OFF)\noption(GGML_HIP \"x\" OFF)\noption(GGML_VULKAN  \"x\" OFF)\n"
+
+
+def plan(files, branch=""):
+    return eb.plan(URL, branch, {name.split("/")[0] for name in files}, lambda name: files.get(name, ""))
+
+
+class PlanTests(unittest.TestCase):
+    def test_ways_of_building(self):
+        llama = plan({"CMakeLists.txt": "cmake_minimum_required(VERSION 3.14...3.28)\n", "ggml/CMakeLists.txt": GGML, ".gitmodules": "", "pyproject.toml": ""})
+        self.assertEqual((llama.name, llama.kind, llama.backends, llama.cmake, llama.glslc, llama.modules),
+                         ("fast", "cmake", ("hip", "cuda", "vulkan", "cpu"), (3, 14), False, True))
+        self.assertEqual(plan({"CMakeLists.txt": "project(x)"}).backends, ())
+        self.assertTrue(plan({"CMakeLists.txt": GGML, "ggml/src/ggml-vulkan/CMakeLists.txt": "find_package(Vulkan COMPONENTS glslc)"}).glslc)
+        self.assertIn("hip", plan({"CMakeLists.txt": "", ".gitmodules": '[submodule "x"]\n\tpath = third_party/llama.cpp\n'}).backends)
+        self.assertEqual(plan({"Cargo.toml": ""}).kind, "cargo")
+        self.assertEqual(plan({"CMakeLists.txt": "", "setup.py": "", "pyproject.toml": ""}).kind, "")
+        other = plan({"setup.sh": "", "README.md": ""})
+        self.assertEqual((other.kind, other.setup, eb.command(other)), ("", ("setup.sh",), ""))
+
+    def test_commands(self):
+        ggml = plan({"CMakeLists.txt": GGML, ".gitmodules": ""})
+        with patch.object(eb, "rocm", return_value=Path("/opt/my rocm")), patch.object(eb, "amd_targets", return_value=["gfx1100", "gfx1200"]), \
+                patch.object(eb, "nvcc", return_value=None), patch.object(eb.engine_update, "jobs", return_value=6):
+            self.assertEqual(eb.command(ggml, "hip"), "git submodule update --init --recursive && HIPCXX=\"$('/opt/my rocm'/bin/hipconfig -l)/clang\" "
+                             "HIP_PATH=\"$('/opt/my rocm'/bin/hipconfig -R)\" cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON "
+                             "-DGPU_TARGETS='gfx1100;gfx1200' && cmake --build build --config Release --parallel 6")
+            self.assertIn("-DGGML_CUDA=ON &&", eb.command(ggml, "cuda"))
+            self.assertNotIn("GGML", eb.command(ggml, "cpu"))
+            self.assertEqual(eb.command(plan({"Cargo.toml": ""})), "cargo build --release")
+            self.assertEqual([eb.best_backend(ggml, makers) for makers in (["amd"], ["nvidia"], ["nvidia", "amd"], [])], ["hip", "vulkan", "hip", "cpu"])
+        with patch.object(eb, "rocm", return_value=None), patch.object(eb, "nvcc", return_value=None):
+            self.assertEqual(eb.best_backend(ggml, ["amd"]), "vulkan")
+            self.assertEqual(eb.best_backend(plan({"Cargo.toml": ""}), ["amd"]), "")
+
+    def test_missing_tools(self):
+        ggml = plan({"CMakeLists.txt": "cmake_minimum_required(VERSION 3.30)\n" + GGML})
+        with patch.object(eb.shutil, "which", lambda name: name in ("git", "g++", "make", "python3", "apt")), patch.object(eb, "header", return_value=False), \
+                patch.object(eb, "cmake_version", return_value=(3, 28)), patch.object(eb, "rocm", return_value=None):
+            missing = [tool for tool in eb.tools(ggml, "vulkan", "/") if not tool.found and tool.package]
+            self.assertEqual([tool.package for tool in missing], ["cmake", "vulkan"])
+            self.assertIn("you have 3.28", missing[0].note)
+            self.assertEqual(eb.how_to_install(missing), ("sudo apt install cmake libvulkan-dev", {}))
+            install, pages = eb.how_to_install([tool for tool in eb.tools(ggml, "hip", "/") if not tool.found and tool.package != "cmake"])
+            self.assertEqual((install, list(pages)), ("", ["ROCm developer kit"]))
+        with patch.object(eb.shutil, "which", return_value=None):
+            self.assertEqual([t.package for t in eb.tools(plan({"Cargo.toml": ""}), "", "/") if not t.found and t.package], ["git", "cargo", "compiler"])
+
+    def test_cards(self):
+        with tempfile.TemporaryDirectory() as temp:
+            nodes, drm = Path(temp, "nodes"), Path(temp, "drm")
+            for number, (version, size) in enumerate(((0, 0), (110000, 24), (90010, 32), (100306, 2))):
+                (nodes / str(number)).mkdir(parents=True)
+                (nodes / str(number) / "properties").write_text(f"cpu_cores_count 0\ngfx_target_version {version}\ndrm_render_minor {number}\n")
+                (drm / f"renderD{number}/device").mkdir(parents=True)
+                (drm / f"renderD{number}/device/mem_info_vram_total").write_text(str(size * 2**30))
+            self.assertEqual(eb.amd_targets(nodes, drm), ["gfx1100", "gfx90a"])
+            for number in "12":
+                (nodes / number / "properties").unlink()
+            self.assertEqual(eb.amd_targets(nodes, drm), ["gfx1036"])
+
+
+class BuildTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.dev, self.folder = self.root / "dev", self.root / "my engines/fast"
+        self.dev.mkdir()
+        sh(self.dev, "init", "-q", "-b", "main")
+        (self.dev / "code").write_text("x")
+        sh(self.dev, "add", ".")
+        sh(self.dev, "commit", "-q", "-m", "one")
+        sh(self.dev, "branch", "try")
+        jobs = patch.object(eb, "JOBS", self.root / "jobs")
+        jobs.start()
+        self.addCleanup(jobs.stop)
+
+    def build(self, command, branch="", address=None):
+        job, script = eb.begin("Fast", URL, branch, self.folder, command, False)
+        self.assertEqual(eb.load(job)["state"], "wait")
+        script[script.index(URL)] = address or str(self.dev)
+        done = subprocess.run(script, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        return eb.load(job)["state"], done.stdout + done.stderr
+
+    def test_builds_in_the_chosen_folder(self):
+        state, _ = self.build('cp code "made; it"', "try")
+        self.assertEqual((state, (self.folder / "made; it").read_text(), sh(self.folder, "branch", "--show-current")), ("done", "x", "try"))
+        self.assertEqual(len(eb.jobs()), 1)
+
+    def test_download_only_and_failures(self):
+        self.assertEqual(self.build("")[0], "done")
+        state, text = self.build("true")  # the folder is taken now
+        self.assertEqual(state, "download-failed")
+        self.assertIn("The download FAILED", text)
+        self.folder = self.root / "other"
+        state, text = self.build("echo error: bad; false")
+        self.assertEqual(state, "build-failed")
+        self.assertIn(str(self.folder), text)
+        self.assertTrue((self.folder / "code").exists())
+
+    def test_closed_terminal(self):
+        job, script = eb.begin("Fast", URL, "", self.folder, "sleep 30", False)
+        script[script.index(URL)] = str(self.dev)
+        with subprocess.Popen(script, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True) as run:
+            for _ in range(100):
+                if (state := eb.load(job)["state"]) == "build":
+                    break
+                eb.time.sleep(.1)
+            self.assertEqual(state, "build")
+            os.killpg(run.pid, 9)
+        self.assertEqual(eb.load(job)["state"], "stopped")
+        job.write_text("{")
+        self.assertEqual(eb.jobs(), {})
+
+    def test_folders(self):
+        self.assertEqual(eb.check_folder(f" {self.root}/new/x "), self.root / "new/x")
+        (self.root / "empty").mkdir()
+        self.assertEqual(eb.check_folder(str(self.root / "empty")), self.root / "empty")
+        for folder, why in (("", "Choose where"), (str(self.dev), "already there"), (str(self.dev / "sub/x"), "git folder of its own"),
+                            ("/proc/x", "may not write"), (f"{self.root}/a,b", "comma")):
+            with self.assertRaisesRegex(ValueError, why):
+                eb.check_folder(folder)
+
+    def test_address_is_checked_first(self):
+        for address in ("", "https://gitlab.com/a/b", "--upload-pack=x"):
+            with self.assertRaises(ValueError):
+                eb.look(address)
+
+
+if __name__ == "__main__":
+    unittest.main()
