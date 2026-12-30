@@ -1,7 +1,8 @@
-<p align="center"><img src="icons/banner.svg" alt="Tokenburner" width="720"></p>
+<p align="center"><img src="icons/banner.svg" alt="Tokenburner" width="860"></p>
 
-<p align="center"><b>Keep track of the LLM engines and models you run on your own computer.</b><br>
+<p align="center"><b>Run your local LLM engines from one window, and stay current with new commits for your favorite open source engines.</b><br>
 Start, stop and switch llama.cpp, vLLM, or anything else you start with a Bash script.<br>
+See what is new on GitHub, let your own model compare it with your local changes, then update.<br>
 For Linux, with AMD and NVIDIA cards.</p>
 
 <p align="center"><img src="docs/main.png" alt="The main window: engines on the left, their models on the right, memory at the bottom" width="860"></p>

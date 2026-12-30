@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" role="img" aria-label="tokenburner">
-  <rect width="1280" height="400" fill="#000000"/>
+  <rect width="1280" height="400" rx="24" fill="#0d1112"/>
   <g fill="#2C363B">
     <rect x="145" y="112" width="130" height="60" rx="12"/>
     <rect x="287" y="112" width="76" height="60" rx="12"/>
