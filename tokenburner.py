@@ -33,7 +33,7 @@ import engine_review
 import engine_update
 from engine_detect import detect_engine, match_path
 from engine_gpu import launcher_layout
-from engine_model import describe_model, freed_model, launcher_files, launcher_slots, program_folder, scripts_of
+from engine_model import built_programs, describe_model, freed_model, launcher_files, launcher_slots, program_folder, scripts_of
 from engine_names import tell_apart
 
 APP_NAME = "Tokenburner"
@@ -1380,7 +1380,7 @@ class EngineApp(Gtk.Application):
         launchers = [] if version else sorted(key for key in IMPORTS if family(key) == source.name)
         folder = source.folder if clone else next((f for _, f in category_folders(source.name, launchers)), None)
         build = "" if version else CATEGORIES[source.name].get("build", "") or (engine_update.build_command(folder, launchers) if clone else "")
-        servers, compared, chats = [], [], []
+        servers, compared, chats, suggested = [], [], [], [""]
 
         dialog = Gtk.Dialog(transient_for=self.window, modal=True, title=f"Update {source.name}", default_width=700)
         dialog.add_css_class("panel")
@@ -1434,6 +1434,13 @@ class EngineApp(Gtk.Application):
                 link.set_tooltip_text("Open the repository in the browser")
                 link.set_halign(Gtk.Align.START)
                 content.append(link)
+                hint = wrapped("", "subtle")
+                hint.set_visible(False)
+                content.append(hint)
+                use = button("Use this command", lambda: (command.set_text(suggested[0]), use.set_visible(False)))
+                use.set_halign(Gtk.Align.START)
+                use.set_visible(False)
+                content.append(use)
             content.append(wrapped("Pull only: new code, no compiling.   Pull and rebuild: new code, then this command in a terminal.\n"
                                    f"Both stop {source.name} first if it runs, and keep your launchers and local changes.", "subtle"))
         content.append(error)
@@ -1450,7 +1457,24 @@ class EngineApp(Gtk.Application):
                 advice.set_text(text)
                 scroll.set_visible(True)
                 height = advice.measure(Gtk.Orientation.VERTICAL, scroll.get_width())[1]
-                scroll.set_min_content_height(max(230, min(height, 440)))
+                scroll.set_min_content_height(max(230, min(height, 440 if build or version else 230)))
+            return False
+
+        def searching(name):
+            if not closed:
+                hint.set_text(f"{name} is looking for the command in the engine's guide…")
+                hint.set_visible(True)
+            return False
+
+        def suggest(name, text, place=""):
+            """A build command from the engine's guide. It is only used if the user takes it."""
+            if not closed:
+                suggested[0] = text
+                hint.set_text((f"{name} found this in the engine's guide. Compare it with the instructions; it can be wrong."
+                               + (f" It builds in {place}, the folder your launchers use." if place else "") + f"\n{text}") if text else
+                              f"{name} found no command in the engine's guide.")
+                hint.set_visible(True)
+                use.set_visible(bool(text) and not command.get_text().strip())
             return False
 
         def decide():
@@ -1497,6 +1521,16 @@ class EngineApp(Gtk.Application):
                 except Exception as exc:  # whatever a server answers, the user can still decide
                     GLib.idle_add(show, who, f"No complete advice from the model: {exc}")
                 GLib.idle_add(decide)
+                if build or version or not clone or closed:
+                    return
+                GLib.idle_add(searching, name)
+                try:
+                    found = engine_build.suggest(source, commits[0].id, gpu_makers(),
+                                                 [p for key in launchers for p in built_programs(key, MODELS)],
+                                                 lambda prompts: chat.ask(prompts, lambda _: None))
+                except Exception:  # as above
+                    found = "", ""
+                GLib.idle_add(suggest, name, *found)
             threading.Thread(target=run, daemon=True).start()
 
         def response(_, result):

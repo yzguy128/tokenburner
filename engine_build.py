@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import engine_update
-from engine_review import cut
+from engine_review import LIMITS, cut
 from engine_update import Source, git
 
 JOBS = engine_update.TRACKERS.with_name("builds")  # one file for each build that the app has not dealt with yet
@@ -81,12 +81,56 @@ def look(address):
         except RuntimeError as exc:
             raise RuntimeError(f"Could not read {url}" + (f", branch {branch}" if branch else "")
                                + f". Check the address and the connection.\n{exc}") from exc
+        return plan_at(source, "HEAD", url, branch)
 
-        def read(name):
-            done = git(source, "show", f"HEAD:{name}", check=False)
-            return done.stdout if not done.returncode else ""
-        names = set(git(source, "ls-tree", "--name-only", "-z", "HEAD").split("\0"))
-        return plan(url, branch, names, read)
+
+def plan_at(source, commit, url, branch):
+    """The Plan for a commit that a clone has."""
+    def read(name):
+        done = git(source, "show", f"{commit}:{name}", check=False)
+        return done.stdout if not done.returncode else ""
+    names = set(git(source, "ls-tree", "--name-only", "-z", commit).split("\0"))
+    return plan(url, branch, names, read)
+
+
+def local_build(folder, programs):
+    """The build folder inside an engine that its launchers start programs from, like "build-rocm"; "" if they use none or several."""
+    folder, found = Path(folder), set()
+    for program in map(Path, programs):
+        if program.is_relative_to(folder) and ":" not in str(program):  # with a colon it is a message that names the program
+            parts = program.relative_to(folder).parts[:-1]
+            found.update("/".join(parts[:n + 1]) for n, part in enumerate(parts) if part.startswith("build"))
+    if len(found) != 1:
+        return ""
+    name = found.pop()
+    try:  # CMake refuses a folder that was set up for code in another place
+        home = re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$", (folder / name / "CMakeCache.txt").read_text(errors="replace"), re.M)
+        return name if home and Path(home[1]).is_relative_to(folder.resolve()) else ""
+    except OSError:
+        return name
+
+
+def with_folder(text, name):
+    """A CMake command that builds in the folder name instead of its own. Unchanged if it does not build in exactly one."""
+    own = {found.removeprefix("./").rstrip("/") for found in re.findall(r"(?<!\S)(?:-B|--build)[ =]*[\"']?([\w./-]+)", text)}
+    if not name or len(own) != 1:
+        return text
+    old = re.escape(own.pop())
+    after = r"(?<!\S)(?:-B|--build|--install|--test-dir|-C|cd|mkdir|mkdir -p)[ =]*[\"']?"
+    return re.sub(rf"({after})(?:\./)?{old}(?=[/\s\"';&]|$)", lambda found: found[1] + name, text)
+
+
+def suggest(source, commit, makers, programs, ask):
+    """(the build command a model finds for an installed engine or "", the user's build folder that was put into it or "").
+
+    programs: what the user's launchers start. ask(prompts): the model's answer.
+    """
+    here = plan_at(source, commit, source.url, source.branch)
+    backend = best_backend(here, makers)
+    proposed, found = command(here, backend), tools(here, backend, source.folder)
+    text = advised(ask([for_model(here, backend, found, proposed, makers, limit) for limit in LIMITS]))[1]
+    fitted = with_folder(text, name := local_build(source.folder, programs))
+    return fitted, name if fitted != text else ""
 
 
 def plan(url, branch, names, read):

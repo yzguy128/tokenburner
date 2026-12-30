@@ -9,6 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import engine_build as eb  # noqa: E402
+import engine_model  # noqa: E402
 from test_engine_update import sh  # noqa: E402
 
 URL = "https://github.com/a/fast"
@@ -171,6 +172,48 @@ class BuildTests(unittest.TestCase):
                             ("/proc/x", "may not write"), (f"{self.root}/a,b", "comma")):
             with self.assertRaisesRegex(ValueError, why):
                 eb.check_folder(folder)
+
+    def test_model_suggests_a_command_for_an_installed_engine(self):
+        (self.dev / "README.md").write_text("## Building\nrun ./setup.sh --rocm\n")
+        sh(self.dev, "add", ".")
+        sh(self.dev, "commit", "-q", "-m", "guide")
+        asked = []
+
+        def ask(prompts):
+            asked.extend(prompts)
+            return "Yes.\nCOMMAND: ./setup.sh --rocm"
+        self.assertEqual(eb.suggest(eb.Source("Fast", self.dev, URL), "HEAD", [], [], ask), ("./setup.sh --rocm", ""))
+        self.assertIn("run ./setup.sh --rocm", asked[0])
+
+    def test_command_gets_the_users_build_folder(self):
+        launcher = self.root / "run.sh"
+
+        def local(text):
+            launcher.write_text(text)
+            engine_model.READ.clear()
+            return eb.local_build(self.dev, engine_model.built_programs(launcher, self.root))
+        (self.root / "profile.json").write_text(f'{{"exe": "{self.dev}/build-mine/server"}}')
+        for text, name in ((f"exec {self.dev}/build-mine/bin/server", "build-mine"), (f'ROOT={self.dev}\nexec "$ROOT/engine/build-mine/server"', "engine/build-mine"),
+                           (f"cd {self.dev}\nexec ./build-mine/server", "build-mine"), ("exec serve --config profile.json", "build-mine"),
+                           (f'echo "Missing: {self.dev}/build-mine/x"\ncd {self.dev}\n./build-mine/x', "build-mine"),
+                           ("exec /opt/other/build/server", ""), (f"# {self.dev}/build-old/x\nexec server", ""),
+                           (f"{self.dev}/build-1/x\n{self.dev}/build-2/x", "")):
+            self.assertEqual(local(text), name, text)
+        (self.dev / "build-mine").mkdir()
+        cache = self.dev / "build-mine/CMakeCache.txt"
+        cache.write_text("CMAKE_HOME_DIRECTORY:INTERNAL=/moved/away\n")
+        self.assertEqual(local(f"{self.dev}/build-mine/x"), "")
+        cache.write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={self.dev.resolve()}/engine\n")
+        self.assertEqual(local(f"{self.dev}/build-mine/x"), "build-mine")
+
+        for text, fitted in (
+                ("cmake -S engine -B build-q4 -DX=build-q4 && cmake --build build-q4 --target strata -j$(nproc)",
+                 "cmake -S engine -B mine -DX=build-q4 && cmake --build mine --target strata -j$(nproc)"),
+                ('cmake -B"./build" && cmake --build ./build && cmake --install build', 'cmake -B"mine" && cmake --build mine && cmake --install mine'),
+                ("mkdir -p build && cmake -B build && cd build && make", "mkdir -p mine && cmake -B mine && cd mine && make"),
+                ("cmake -B a && cmake --build b", "cmake -B a && cmake --build b"), ("./setup.sh --rocm", "./setup.sh --rocm"), ("", "")):
+            self.assertEqual(eb.with_folder(text, "mine"), fitted)
+        self.assertEqual(eb.with_folder("cmake -B build", ""), "cmake -B build")
 
     def test_address_is_checked_first(self):
         for address in ("", "https://gitlab.com/a/b", "--upload-pack=x"):

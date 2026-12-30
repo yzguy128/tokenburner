@@ -187,24 +187,26 @@ def words_of(path, models):
 BUILT = re.compile(r"(/.+?)/(?:target/(?:release|debug)|build[^/]*(?:/bin)?(?:/Release)?)/[^/]+")
 
 
-def program_folder(path, models):
-    """The folder of the engine whose built program a launcher starts, also through other scripts and profiles, or None."""
+def built_programs(path, models):
+    """The paths of programs in build folders that a launcher starts, also through other scripts and profiles. They need not exist."""
     try:
         if Path(path).stat().st_size > 1024 * 1024:
-            return None
+            return
         for script, _, lines in scripts_of(path, models):
             for cwd, words in lines:
                 for word in words:
                     if word.endswith(".json"):
                         word = load_config(word, (cwd, script.parent, models)).get("exe", "")
-                    if "/" not in word or "$" in word:
-                        continue
-                    program = os.path.normpath(cwd / word)
-                    if (found := BUILT.fullmatch(program)) and os.path.isfile(program) and os.access(program, os.X_OK):
-                        return Path(found[1])
+                    if "/" in word and "$" not in word and BUILT.fullmatch(program := os.path.normpath(cwd / word)):
+                        yield program
     except (OSError, UnicodeError):
         pass
-    return None
+
+
+def program_folder(path, models):
+    """The folder of the engine whose built program a launcher starts, or None."""
+    return next((Path(BUILT.fullmatch(program)[1]) for program in built_programs(path, models)
+                 if os.path.isfile(program) and os.access(program, os.X_OK)), None)
 
 
 SLOT_FLAGS = "--parallel", "-np", "--n-parallel", "--slots", "--max-num-seqs", "--max-running-requests"

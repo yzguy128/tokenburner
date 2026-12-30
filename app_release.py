@@ -10,7 +10,7 @@ from pathlib import Path
 import engine_update
 from engine_update import UPSTREAM, git
 
-VERSION = "1.4.2"  # the release this copy is; its tag on GitHub has a v before it
+VERSION = "1.4.3"  # the release this copy is; its tag on GitHub has a v before it
 REPO = "yzguy128/tokenburner"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 ALL = f"https://api.github.com/repos/{REPO}/releases?per_page=30"
