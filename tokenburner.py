@@ -656,6 +656,8 @@ headerbar {background:#202122; color:#edf0f1; border-bottom:1px solid #292e30;}
 .panel button.star:hover {background:#30383b; color:#edf0f1;}
 .panel button.starred, .panel button.starred:hover {color:#ff995e;}
 .panel button.release {color:#ff995e; border-color:#74452b;}
+image.folder {color:#7f8a8f;}
+image.folder:hover {color:#ff995e;}
 .commit {font-family:monospace; font-size:10.5px; font-weight:normal; color:#7f8a8f;}
 .panel scale.slots {padding:4px 6px;}
 .panel scale.slots trough {background:#303738; border:none; min-height:5px; border-radius:3px;}
@@ -856,6 +858,10 @@ class EngineApp(Gtk.Application):
         self.engines_title = label("LOCAL ENGINES", "eyebrow")
         side.append(self.engines_title)
         self.nav = box(True, 4)
+        self.signs = {}  # folder icon in the sidebar -> the folder it opens
+        click = Gtk.GestureClick(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        click.connect("pressed", self.sign_pressed)
+        self.nav.add_controller(click)
         engines = Gtk.ScrolledWindow(vexpand=True, min_content_height=120)
         engines.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         engines.set_child(self.nav)
@@ -1816,6 +1822,22 @@ class EngineApp(Gtk.Application):
                 self.status.set_text(f"Could not open {folder}: {exc.message}")
         Gtk.FileLauncher.new(Gio.File.new_for_path(str(folder))).launch(self.window, None, opened)
 
+    def folder_sign(self, folder):
+        """A folder as small as the commit beside it, that opens the engine's folder. It sits in a button, so it cannot be one."""
+        sign = Gtk.Image.new_from_icon_name("folder-symbolic")
+        sign.set_pixel_size(11)
+        style(sign, "folder")
+        sign.set_cursor(Gdk.Cursor.new_from_name("pointer"))
+        sign.set_tooltip_text(f"Open this engine's folder in the file manager\n{folder}")
+        self.signs[sign] = folder
+        return sign
+
+    def sign_pressed(self, click, _, x, y):
+        """Open the folder if a folder sign was clicked. The sidebar asks this before the row around the sign gets the click."""
+        if folder := self.signs.get(self.nav.pick(x, y, Gtk.PickFlags.DEFAULT)):
+            click.set_state(Gtk.EventSequenceState.CLAIMED)
+            self.open_folder(folder)
+
     def folder_button(self, name, keys):
         """The icon that opens an engine's folder, or a menu if its launchers use several. None without a folder."""
         folders = [(tag, folder) for tag, folder in category_folders(name, keys) if folder.is_dir()]
@@ -1858,6 +1880,7 @@ class EngineApp(Gtk.Application):
             self.selected = next(iter(sorted(groups, key=group_order)), None)
         for area in self.top, self.nav, self.head, self.news, self.rows:
             clear(area)
+        self.signs = {}
         self.engines_title.set_text(f"LOCAL ENGINES ({len(groups)})")
         self.stars = {}
         self.chosen = None
@@ -1885,14 +1908,23 @@ class EngineApp(Gtk.Application):
             names = box(True, 1)
             names.set_hexpand(True)
             names.append(title)
-            tips, engines = [], [(tag, self.versions[folder]) for tag, folder in category_folders(name, keys)
-                                 if folder in self.versions]
-            for tag, (short, edited, subject, age) in engines:
+            tips, engines = [], [(tag, folder, self.versions.get(folder)) for tag, folder in category_folders(name, keys)
+                                 if folder in self.versions or folder.is_dir()]
+            for tag, folder, version in engines:
+                place = box(gap=5)
+                names.append(place)
+                if not version:  # no git clone, so there is no commit to show
+                    if len(engines) > 1:
+                        place.append(label(tag, "commit"))
+                    place.append(self.folder_sign(folder))
+                    continue
+                short, edited, subject, age = version
                 # The folder "Name-x" on the page Name is "x"; the full name is in the tooltip.
                 brief = re.sub(rf"(?i)^{re.escape(name)}[-_ ]", "", tag)
                 note = label(f"{brief} {short}{edited}" if len(engines) > 1 else short + edited, "commit")
                 note.set_ellipsize(2)
-                names.append(note)
+                place.append(note)
+                place.append(self.folder_sign(folder))
                 tips.append(f"{tag}: {short}, {age}{', with local edits' if edited else ''}\n{subject}")
             if tips:
                 item.set_tooltip_text("\n\n".join(tips))

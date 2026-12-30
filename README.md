@@ -18,7 +18,7 @@ For Linux, with AMD and NVIDIA cards.</p>
 | 🏠 **Default model** | Try another model; when nobody uses it any more, your everyday model comes back. |
 | 🤖 **Your own model helps** | It reads build guides and new commits for you. None running? Start a favorite right there. |
 | 🎴 **A richer running card** | Graphics cards, slots, port and context length at a glance. |
-| 📁 **Folder button** | Opens an engine's folder from its page. |
+| 📁 **Folder icons** | Open an engine's folder from the sidebar or its page, for example to be sure before you delete it yourself. |
 | 🪶 **Lighter** | About 40 MB of memory, where 1.3 took 93 to 119 MB. |
 
 ### 🐙 From a GitHub link to a built engine
