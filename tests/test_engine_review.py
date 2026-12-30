@@ -187,6 +187,13 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(chat.ask(["long", "short"], lambda _: None), "ok")
         self.assertEqual(self.asked[1]["messages"][0]["content"], "short")
 
+    def test_question_waits_for_the_model_and_checks_the_answer(self):
+        replies = [lambda h: h.send_error(503), lambda h: self.say(h, {"content": "17 + 25 = 42."}), lambda h: self.say(h, {"content": "142"})]
+        port = self.serve(lambda h: replies.pop(0)(h)).port
+        with patch.object(er.time, "sleep"):
+            self.assertEqual(er.test_question(port), ("17 + 25 = 42.", True))
+        self.assertEqual(er.test_question(port), ("142", False))
+
     def test_problems_are_told(self):
         for reply, words in ((lambda h: h.send_error(401), "API key"), (lambda h: h.send_error(404), "OpenAI"),
                              (lambda h: self.say(h, {"content": "half"}, end=""), "broke off"), (lambda h: self.say(h), "no answer")):

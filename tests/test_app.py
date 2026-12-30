@@ -21,7 +21,7 @@ class AppTests(unittest.TestCase):
         config = self.root / "config"
         changes = patch.multiple(app, IMPORTS=set(), CATEGORIES={}, ASSIGNED={}, DESCRIBED={}, VARIANTS={}, NAMES={}, NAMES_FILE=config / "names.json", MODELS=self.root / "models",
                                  IMPORT_FILE=config / "launchers.json", CATEGORY_FILE=config / "engines.json",
-                                 SLOTS_FILE=config / "slots.json", LOGO_DIR=config / "logos")
+                                 SLOTS_FILE=config / "slots.json", STARRED=set(), FAVORITES_FILE=config / "favorites.json", LOGO_DIR=config / "logos")
         changes.start()
         self.addCleanup(changes.stop)
 
@@ -66,6 +66,23 @@ class AppTests(unittest.TestCase):
         self.assertEqual(app.load_names(), {"/c.sh": "fine"})
         app.NAMES_FILE.write_text("[broken")
         self.assertEqual(app.load_names(), {})
+
+    def test_favorites(self):
+        keys = [self.launcher(f"vllm serve org/{name}-7B-AWQ", f"{name}.sh") for name in ("Foo", "Bar", "Baz")]
+        app.save_engine(None, "vLLM", "", None)
+        self.assertEqual(app.favorites(), [])
+        for key in keys[:2]:
+            app.save_favorite(key, True)
+        self.assertEqual((app.favorites(), app.load_favorites()), ([keys[1], keys[0]], set(keys[:2])))
+        app.save_favorite(keys[1], False)
+        self.assertEqual((app.favorites(), app.load_favorites()), ([keys[0]], {keys[0]}))
+        app.remove_entries((keys[0],))  # not shown any more once it is off the list
+        self.assertEqual(app.favorites(), [])
+        for damaged in ("[broken", '{"a": 1}', "5"):
+            app.FAVORITES_FILE.write_text(damaged)
+            self.assertEqual(app.load_favorites(), set(), damaged)
+        app.FAVORITES_FILE.write_text('["/a.sh", 5, null]')
+        self.assertEqual(app.load_favorites(), {"/a.sh"})
 
     def test_engine_lifecycle(self):
         key = self.launcher("vllm serve x")
@@ -142,7 +159,7 @@ class AppTests(unittest.TestCase):
     def test_stop_ends_only_the_chosen_engine_and_switch_all(self):
         one, two = self.launcher("a", "a.sh"), self.launcher("b", "b.sh")
         panel = SimpleNamespace(running={k: Running(k, 9, 8000, (9,)) for k in (one, two)}, launch=Mock(), status=Mock(),
-                                ask=lambda *args: args[-1](), work=lambda _, job, done: done(job()))
+                                stopping_text=lambda keys: "", ask=lambda *args: args[-1](), work=lambda _, job, done: done(job()))
         with patch.object(app.engine_process, "stop", return_value=[]) as stop:
             app.EngineApp.change(panel, None, (one,))
             self.assertEqual([c.args for c in stop.call_args_list], [(one,)])
@@ -153,6 +170,25 @@ class AppTests(unittest.TestCase):
         with patch.object(app.engine_process, "stop", return_value=[77]), self.assertRaisesRegex(RuntimeError, "77"):
             app.EngineApp.change(panel, two)
         panel.launch.assert_called_once()
+
+    def test_stopping_a_busy_engine_is_pointed_out(self):
+        key = self.launcher("a", "a.sh")
+        panel = SimpleNamespace(running={key: Running(key, 9, 8000, (9,))})
+        with patch.object(app, "is_pyroclast", return_value=True):
+            for found, told in (((4, 2, 1), "answering 3 chats right now"), ((4, 1, 0), "answering 1 chat right now"), ((4, 0, 0), ""), (None, "")):
+                with patch.object(app, "chat_slots", return_value=found):
+                    text = app.EngineApp.stopping_text(panel, [key])
+                self.assertIn(told, text)
+                self.assertEqual("⚠" in text, bool(told))
+
+    def test_question_after_a_rebuild_is_asked_once(self):
+        key = self.launcher("a", "a.sh")
+        item = {"folder": "/x", "before": "b", "after": "a", "ref": "r", "keep": "/k", "built": True, "test": True}
+        with patch.object(app.engine_update, "LAST", self.root / "last.json"), patch.object(app.threading, "Thread") as thread:
+            app.engine_update.remember(app.family(key), item)
+            for _ in range(2):  # the second time with what was read before the first
+                app.EngineApp.test_update(SimpleNamespace(undoable={app.family(key): dict(item)}, status=Mock()), key, 8000)
+            thread.assert_called_once()
 
     def test_card_picture_follows_the_hardware(self):
         plain = self.launcher("server --gpu 0", "a.sh")
@@ -191,6 +227,25 @@ class AppTests(unittest.TestCase):
             self.assertEqual((app.LOGO_DIR / app.CATEGORIES[icon.stem]["logo"]).read_bytes(), icon.read_bytes())
         app.save_engine("chip", "chip", "", "")  # clearing deletes the app's copy only
         self.assertTrue(all(icon.is_file() for icon in icons))
+
+    def test_dashboard_that_comes_with_an_engine(self):
+        folder = self.root / "Pyroclast"
+        for name in ("target/release", "tools"):
+            (folder / name).mkdir(parents=True)
+        key = self.launcher(f"exec {folder}/target/release/pyroclast --port 8123", "a.sh")
+        self.assertIsNone(app.dashboard(key))
+        (folder / "target/release/pyroclast").write_text("")
+        self.assertIsNone(app.dashboard(key))
+        panel = SimpleNamespace(running={key: Running(key, 9, 8124, (9,))}, status=Mock())
+        for name in ("monitor.py", "dashboard.py"):
+            script = folder / "tools" / name
+            script.write_text("")
+            self.assertEqual(app.dashboard(key), script)
+            with patch.object(app.shutil, "which", lambda name: name == "xterm"), patch.object(app.subprocess, "Popen") as start:
+                app.EngineApp.open_dashboard(panel, key)
+            self.assertEqual(start.call_args.args[0][-4:], ["env", "PYROCLAST_PORT=8124", sys.executable, str(script)])
+            self.assertEqual(len(start.call_args.args[0]) > 4, name == "monitor.py")
+        self.assertIsNone(app.dashboard(self.launcher("server --port 1", "b.sh")))
 
     def test_monitor_page_of_an_engine(self):
         key = self.launcher("vllm serve x")

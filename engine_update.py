@@ -1,15 +1,18 @@
 """Look for new commits in the GitHub repositories the user named. Only update() changes an engine's files."""
+import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 TRACKERS = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "tokenburner/repos"
 BACKUPS = TRACKERS.with_name("backups")
+LAST = TRACKERS.with_name("last-updates.json")  # engine -> what undo() needs to take its last update back
 UPSTREAM, INSTALLED = "refs/tokenburner/upstream", "refs/tokenburner/installed"
 LIMIT = 50  # commits listed at most
 
@@ -201,3 +204,135 @@ def update(source, commit, launchers=()):
                 launcher.write_bytes(content)
                 launcher.chmod(mode)
     return keep, ref
+
+
+def restore(source, before, ref):
+    """Undo update(): back to the commit before it, with the local changes it kept in ref."""
+    git(source, "reset", "--quiet", "--hard", before)
+    if git(source, "rev-parse", ref) != before:
+        git(source, "stash", "apply", "--quiet", "--index", ref)
+
+
+def programs(folder):
+    """The programs and libraries that a build in this folder has made and the next one replaces."""
+    folder = Path(folder)
+    found = []
+    for build in sorted(cache.parent for cache in folder.glob("*/CMakeCache.txt")):
+        for place, folders, names in os.walk(build):
+            folders[:] = [name for name in folders if name != "CMakeFiles"]
+            found += [Path(place) / name for name in names]
+    found += (folder / "target/release").glob("*")
+    return [path for path in found if path.is_symlink() and ".so" in path.name or path.is_file() and is_program(path)]
+
+
+def is_program(path):
+    with open(path, "rb") as file:
+        return file.read(4) == b"\x7fELF" and (os.access(path, os.X_OK) or ".so" in path.name)
+
+
+def copy(source, target):
+    """Copy a file or link in the place of another. A running program, or another name of the same file, keeps the old one."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(target.name + ".tokenburner")
+    temp.unlink(missing_ok=True)
+    shutil.copy2(source, temp, follow_symlinks=False)
+    os.replace(temp, target)
+
+
+def last_updates():
+    """What is known about the last update of each engine. A damaged file only loses the way back."""
+    try:
+        saved = json.loads(LAST.read_text())
+        return {name: item for name, item in saved.items()
+                if all(isinstance(item[key], str) for key in ("folder", "before", "after", "ref", "keep")) and isinstance(item["built"], bool) and isinstance(item["test"], bool)}
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return {}
+
+
+def remember(name, item):
+    """Save what is known about the last update of an engine, or forget it with None."""
+    known = last_updates()
+    known.pop(name, None)
+    if item:
+        known[name] = item
+    LAST.parent.mkdir(parents=True, exist_ok=True)
+    temp = LAST.with_name(LAST.name + ".new")
+    temp.write_text(json.dumps(known, indent=2))
+    temp.replace(LAST)
+
+
+def update_engine(source, commit, launchers=(), build=False):
+    """update(), and keep what undo() needs. build: the programs are built anew after this, so the present ones are kept too."""
+    before = git(source, "rev-parse", "HEAD")
+    spare = BACKUPS / f"programs-{time.time_ns()}"
+    if build:
+        # Copied first: without room for them nothing is updated.
+        try:
+            for path in programs(source.folder):
+                copy(path, spare / path.relative_to(source.folder))
+        except OSError as exc:
+            shutil.rmtree(spare, ignore_errors=True)
+            raise RuntimeError(f"Could not keep a copy of the present program: {exc}. Nothing was updated.") from exc
+    try:
+        keep, ref = update(source, commit, launchers)
+    except BaseException:
+        shutil.rmtree(spare, ignore_errors=True)
+        raise
+    if spare.exists():
+        spare.rename(keep / "programs")
+    old = last_updates().get(source.name)
+    remember(source.name, {"folder": str(source.folder), "before": before, "after": git(source, "rev-parse", "HEAD"),
+                           "ref": ref, "keep": str(keep), "built": build, "test": False})
+    if old:  # the programs of one update back are enough
+        shutil.rmtree(Path(old["keep"]) / "programs", ignore_errors=True)
+    return keep, ref
+
+
+def undoable(name):
+    """The last update of an engine, if the engine is still where that update left it."""
+    item = last_updates().get(name)
+    if item:
+        try:
+            if git(Source(name, Path(item["folder"])), "rev-parse", "HEAD") == item["after"]:
+                return item
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def undo(name):
+    """Take the last update of an engine back: its code, the user's changes and the programs as they were.
+
+    What was changed since the update stays in git under the name that is returned.
+    """
+    if not (item := undoable(name)):
+        raise RuntimeError(f"{name} was changed since its last update, so that cannot be undone here.")
+    source = Source(name, Path(item["folder"]))
+    ref = f"refs/tokenburner/backup/undone-{time.time_ns()}"
+    git(source, "update-ref", ref, git(source, "stash", "create", "before the undo") or "HEAD")
+    restore(source, item["before"], item["ref"])
+    kept = Path(item["keep"]) / "programs"
+    try:
+        if item["built"] and (source.folder / ".gitmodules").is_file():  # a build may have moved them along
+            git(source, "submodule", "--quiet", "update", "--recursive", "--no-fetch", timeout=300)
+        for path in [path for path in kept.rglob("*") if path.is_symlink() or path.is_file()]:
+            copy(path, source.folder / path.relative_to(kept))
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"The code is back as it was, but not all of the rest: {exc}\n"
+                           f"Build {name} again" + (f", or copy the old program from {kept}." if kept.is_dir() else ".")) from exc
+    remember(name, None)
+    shutil.rmtree(kept, ignore_errors=True)
+    return ref
+
+
+def built(name):
+    """The build after an update is done: the engine's next start gets a test question."""
+    if item := last_updates().get(name):
+        remember(name, {**item, "test": True})
+
+
+if __name__ == "__main__":  # for the terminal in which an engine is built
+    try:
+        {"built": built, "undo": undo}[sys.argv[1]](sys.argv[2])
+    except (OSError, RuntimeError, subprocess.SubprocessError) as problem:
+        sys.exit(str(problem))

@@ -118,10 +118,10 @@ have them choose **Copy instructions** there and follow that text. In any case:
 | `engine_process.py` | Finds and stops running engines, reads ports, picks a terminal |
 | `engine_detect.py`, `engine_model.py`, `engine_gpu.py` | Read the engine, model and GPU layout from a launcher's text |
 | `engine_names.py` | Adds words that tell launchers of the same model apart |
-| `app_release.py` | The app's version, and the look for a newer release. Raise `VERSION` before tagging a release |
-| `engine_update.py` | Looks for new commits on GitHub, and updates a clone |
+| `app_release.py` | The app's version, the look for a newer release, and the update to it. Raise `VERSION` before tagging a release |
+| `engine_update.py` | Looks for new commits on GitHub, updates a clone, and undoes the last update |
 | `engine_page.py` | Finds out if a web page answers |
-| `engine_review.py` | Asks the running model to compare an update with local changes |
+| `engine_review.py` | Asks the running model to compare an update with local changes, and asks a rebuilt engine a test question |
 
 - Never run anything a model answers. It reads commits from strangers; its text is only shown.
 - An update must keep launchers, local changes and local commits, or put everything back.

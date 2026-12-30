@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -41,17 +42,26 @@ IMPORT_FILE = CONFIG / "launchers.json"
 CATEGORY_FILE = CONFIG / "engines.json"  # added engines, and which engine each launcher belongs to
 SLOTS_FILE = CONFIG / "slots.json"  # slots, for the launchers where the user chose
 NAMES_FILE = CONFIG / "names.json"  # names, for the launchers where the user wrote one
+FAVORITES_FILE = CONFIG / "favorites.json"  # the launchers with a star
 LONGEST_NAME = 60
 MOST_SLOTS = 16  # the end of the slider; an engine may allow fewer
 SLOT_SETTINGS = "TOKENBURNER_SLOTS", "PYROCLAST_SLOTS"  # what a script may use to receive the choice
 LOGO_DIR = CONFIG / "logos"
 ENGINE_ICONS = APP_DIR / "icons/engines"  # to choose from, for engines without a logo of their own
 OTHER = "Other"
-# $1 folder, $2 command, $3 git's name for the state before the update
+FAVORITES = ""  # the page of the launchers with a star; no engine can have this name
+# $1 folder, $2 command, $3 Python, $4 engine_update.py, $5 engine
 REBUILD = '''cd -- "$1" || exit 1
 printf '%s\\n\\n' "$2"
-if bash -c "$2"; then printf '\\nThe rebuild is done. You can start the engine again.\\n'
-else printf '\\nThe rebuild FAILED. The new code is in place, but the program may be old or incomplete.\\nYour code before the update is kept in git as %s\\n' "$3"; fi
+if bash -c "$2"; then "$3" "$4" built "$5"; printf '\\nThe rebuild is done. You can start the engine again. Tokenburner then asks it a test question.\\n'
+else
+  printf '\\nThe rebuild FAILED. The new code is in place, but the program may be old or incomplete.\\n'
+  read -rp "Put the version back that you had before the update? [Y/n] " answer || answer=n
+  case "$answer" in
+    [nN]*) printf 'Left as it is. Undo update on the page of the engine still puts it back.\\n';;
+    *) if "$3" "$4" undo "$5"; then printf 'Done. The version from before the update is back.\\n'; fi;;
+  esac
+fi
 read -rp "Press Enter to close."'''
 LOADING = "Loading in the terminal. Check there for startup details."
 
@@ -61,6 +71,7 @@ CATEGORIES = {}  # name -> {"logo": file name in LOGO_DIR or "", "match": [lower
 ASSIGNED = {}    # launcher -> category
 DESCRIBED = {}   # launcher -> what refresh() last read from it
 NAMES = {}       # launcher -> the user's own name for it
+STARRED = set()  # launchers on the page Favorites
 VARIANTS = {}    # launcher -> words that tell it from others on its page with the same model
 
 
@@ -284,6 +295,28 @@ def load_names():
         return {key: name for key, name in saved.items() if isinstance(name, str) and name and tidy_name(name) == name}
     except (OSError, ValueError, AttributeError):
         return {}
+
+
+def load_favorites():
+    """The launchers with a star. A damaged file only loses the stars."""
+    try:
+        saved = json.loads(FAVORITES_FILE.read_text())
+        return {key for key in saved if isinstance(key, str)} if isinstance(saved, list) else set()
+    except (OSError, ValueError):
+        return set()
+
+
+def save_favorite(key, on):
+    """Give a launcher a star, or take it away."""
+    keys = load_favorites() - {key} | ({key} if on else set())
+    write_json(FAVORITES_FILE, sorted(keys))
+    STARRED.clear()
+    STARRED.update(keys)
+
+
+def favorites():
+    """The launchers of the page Favorites, by engine and name."""
+    return sorted(STARRED & IMPORTS, key=lambda key: (group_order(family(key)), profile(key)))
 
 
 def tidy_name(text):
@@ -521,6 +554,14 @@ def monitor_page(key, port):
     return CATEGORIES.get(family(key), {}).get("monitor", "").replace(engine_page.PORT, str(port))
 
 
+def dashboard(key):
+    """The dashboard program that comes with a launcher's engine, or its terminal view, or None. Known for Pyroclast."""
+    if not is_pyroclast(key):
+        return None
+    tools = engine_folder(key) / "tools"
+    return next((script for script in (tools / "dashboard.py", tools / "monitor.py") if script.is_file()), None)
+
+
 def launcher_tooltip(key):
     port = engine_process.launcher_port(key, MODELS)
     return (f"Launcher: {key}\nEngine folder: {engine_folder(key) or 'Not detected'}\n"
@@ -558,6 +599,9 @@ headerbar {background:#202122; color:#edf0f1; border-bottom:1px solid #292e30;}
 .panel button.rename {padding:2px; min-height:0; min-width:0; color:#6d787d;}
 .panel button.rename:hover {color:#edf0f1;}
 .panel entry.name {min-height:26px; padding:0 8px; font-weight:bold;}
+.panel button.star {padding:4px; margin:0 -6px; min-height:0; min-width:0; color:#7f8a8f;}
+.panel button.star:hover {background:#30383b; color:#edf0f1;}
+.panel button.starred, .panel button.starred:hover {color:#ff995e;}
 .panel button.release {color:#ff995e; border-color:#74452b;}
 .commit {font-family:monospace; font-size:10.5px; font-weight:normal; color:#7f8a8f;}
 .panel scale.slots {padding:4px 6px;}
@@ -654,6 +698,14 @@ def emblem(name, size):
     return image
 
 
+def star_image(size):
+    """The picture of the page Favorites, in a space as large as an engine's logo."""
+    image = Gtk.Image.new_from_icon_name("starred-symbolic")
+    image.set_pixel_size(round(size * .7))
+    image.set_size_request(size, size)
+    return style(image, "accent")
+
+
 def wordmark(height):
     """The app's logo with its name in it."""
     # A picture takes the size of its file, so the file is read at the size wanted.
@@ -711,6 +763,10 @@ class EngineApp(Gtk.Application):
         self.slots = load_slots()
         self.editing = None  # the field in which a name is being written
         NAMES.update(load_names())
+        STARRED.update(load_favorites())
+        self.stars = {}  # launcher -> its star button on this page
+        self.undoable = {}  # engine -> its last update, while that can be undone
+        self.again = False  # start the app again once it has ended
         self.chats = {}  # launcher -> chats_text()
         self.chats_labels = {}
         self.versions = {}  # engine folder -> engine_versions()
@@ -727,7 +783,7 @@ class EngineApp(Gtk.Application):
         provider.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider, 700)
         self.window = Gtk.ApplicationWindow(application=self, title=APP_NAME,
-                                            default_width=1000, default_height=750)
+                                            default_width=1040, default_height=750)
         self.window.connect("close-request", lambda *_: self.busy)
         self.panel = box(classes="panel")
         self.window.set_child(self.panel)
@@ -736,11 +792,13 @@ class EngineApp(Gtk.Application):
         side.set_hexpand(False)
         self.panel.append(side)
         side.append(wordmark(58))
+        self.top = box(True)  # the page Favorites, once there are any
+        side.append(self.top)
         side.append(label("LOCAL ENGINES", "eyebrow"))
         self.nav = box(True, 4)
         self.nav.set_vexpand(True)
         side.append(self.nav)
-        self.release = button("", lambda: self.open_page(app_release.PAGE), "release")
+        self.release = button("", self.show_release_notes, "release")
         self.release.set_visible(False)
         side.append(self.release)
         side.append(button("Add engine…", self.edit_engine))
@@ -865,9 +923,74 @@ class EngineApp(Gtk.Application):
 
     def show_release(self, version):
         self.release.set_label(f"{APP_NAME} {version} is out")
-        self.release.set_tooltip_text(f"You have {app_release.VERSION}. Opens the download page in your browser.")
+        self.release.set_tooltip_text(f"You have {app_release.VERSION}. Shows what is new.")
         self.release.set_visible(bool(version))
         return False
+
+    def show_release_notes(self):
+        """What newer releases of this app bring, as show_commits() does for an engine."""
+        self.work("Reading what is new…", app_release.news, self.show_news)
+
+    def show_news(self, news):
+        self.status.set_text("")
+        if not news:
+            self.status.set_text("There is no newer release any more.")
+            return
+        version = news[0][0]
+        dialog = Gtk.Dialog(transient_for=self.window, modal=True, title=f"New in {APP_NAME}", default_width=680, default_height=560)
+        dialog.add_css_class("panel")
+        dialog.add_button("Open on GitHub", Gtk.ResponseType.HELP)
+        dialog.add_button("Close", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Update…", Gtk.ResponseType.APPLY).add_css_class("suggested-action")
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        content = box(True, 12, 20)
+        dialog.get_content_area().append(content)
+        content.append(label(f"{APP_NAME} {version} is out", "strong"))
+        content.append(label(f"You have {app_release.VERSION}, in {APP_DIR}", "subtle"))
+        notes = box(True, 14, 4)
+        for index, (number, date, text) in enumerate(news):
+            if index:
+                notes.append(Gtk.Separator())
+            notes.append(label(f"{number}  ·  {date}", "subtle metric"))
+            body = label(text or "No notes for this release.")
+            body.set_wrap(True)
+            body.set_wrap_mode(2)
+            body.set_max_width_chars(70)
+            body.set_selectable(True)
+            notes.append(body)
+        scroll = Gtk.ScrolledWindow(vexpand=True, min_content_height=260)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_child(notes)
+        content.append(scroll)
+
+        def response(_, result):
+            if result == Gtk.ResponseType.HELP:
+                self.open_page(app_release.PAGE)
+                return
+            dialog.destroy()
+            if result == Gtk.ResponseType.APPLY:
+                self.work(f"Fetching {APP_NAME} {version}…", lambda: app_release.prepare(version), fetched)
+
+        def fetched(commits):
+            self.status.set_text("")
+            if commits:
+                self.review_update(app_release.SOURCE, commits, version)
+            else:
+                self.ask(f"Restart {APP_NAME}?", f"{APP_NAME} {version} is already in {APP_DIR}. It is used after a restart. "
+                         "Running engines keep running.", "Restart", self.restart)
+        dialog.connect("response", response)
+        dialog.present()
+
+    def update_app(self, version, commit):
+        def done(_):
+            self.status.set_text(f"{APP_NAME} {version} is installed. Restarting…")
+            self.restart()
+        self.work(f"Updating to {APP_NAME} {version}…", lambda: app_release.install(commit.id), done)
+
+    def restart(self):
+        """Close the app and start the copy on disk. Engines run in terminals of their own and are found again."""
+        self.again = True
+        self.quit()
 
     def watch_updates(self):
         """Ask the repositories once an hour; notice within seconds what was updated."""
@@ -891,16 +1014,18 @@ class EngineApp(Gtk.Application):
             for key in IMPORTS.copy():
                 groups.setdefault(family(key), []).append(key)
             folders = {folder for name, keys in groups.items() for _, folder in category_folders(name, keys)}
-            GLib.idle_add(self.show_updates, found, engine_versions(folders))
+            undoable = {name: item for name in engine_update.last_updates() if name in groups and (item := engine_update.undoable(name))}
+            GLib.idle_add(self.show_updates, found, engine_versions(folders), undoable)
             time.sleep(5)
 
-    def show_updates(self, found, versions):
+    def show_updates(self, found, versions, undoable):
         # The age of a commit changes all the time; only new commits are worth a redraw.
         def key(updates):
             return {name: [c.id for c in commits] for name, commits in updates.items()}
         changed = (key(found) != key(self.updates)
-                   or {k: v[:3] for k, v in versions.items()} != {k: v[:3] for k, v in self.versions.items()})
-        self.updates, self.versions = found, versions
+                   or {k: v[:3] for k, v in versions.items()} != {k: v[:3] for k, v in self.versions.items()}
+                   or undoable.keys() != self.undoable.keys())
+        self.updates, self.versions, self.undoable = found, versions, undoable
         if changed and not self.busy:
             self.render()
         return False
@@ -984,24 +1109,29 @@ class EngineApp(Gtk.Application):
         dialog.connect("response", response)
         dialog.present()
 
-    def review_update(self, source, commits):
-        """Let the running model compare an update with the local changes, then ask the user what to do."""
+    def review_update(self, source, commits, version=""):
+        """Let the running model compare an update with the local changes, then ask the user what to do.
+
+        version: the update is this release of the app itself.
+        """
         clone = source.have == "HEAD"
-        launchers = sorted(key for key in IMPORTS if family(key) == source.name)
+        launchers = [] if version else sorted(key for key in IMPORTS if family(key) == source.name)
         folder = source.folder if clone else next((f for _, f in category_folders(source.name, launchers)), None)
-        build = CATEGORIES[source.name].get("build", "") or (engine_update.build_command(folder, launchers) if clone else "")
+        build = "" if version else CATEGORIES[source.name].get("build", "") or (engine_update.build_command(folder, launchers) if clone else "")
         server = next(((key, item.port) for key, item in self.running.items() if item.port), None)
         chat = engine_review.Chat(server[1]) if server else None
 
         dialog = Gtk.Dialog(transient_for=self.window, modal=True, title=f"Update {source.name}", default_width=700)
         dialog.add_css_class("panel")
-        copy = dialog.add_button("Copy instructions", Gtk.ResponseType.HELP)
-        copy.set_tooltip_text("For a coding assistant that can run commands: where everything is, and what it must not do")
+        if not version:
+            copy = dialog.add_button("Copy instructions", Gtk.ResponseType.HELP)
+            copy.set_tooltip_text("For a coding assistant that can run commands: where everything is, and what it must not do")
         cancel = dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
         choices = []
         if clone:
-            choices = [dialog.add_button("Pull only", Gtk.ResponseType.APPLY), dialog.add_button("Pull and rebuild", Gtk.ResponseType.OK)]
-            choices[1].add_css_class("suggested-action")
+            choices = [dialog.add_button("Update and restart", Gtk.ResponseType.APPLY)] if version else [
+                dialog.add_button("Pull only", Gtk.ResponseType.APPLY), dialog.add_button("Pull and rebuild", Gtk.ResponseType.OK)]
+            choices[-1].add_css_class("suggested-action")
             for choice in choices:
                 choice.set_sensitive(False)
         dialog.set_default_response(Gtk.ResponseType.CANCEL)
@@ -1031,7 +1161,10 @@ class EngineApp(Gtk.Application):
         command = Gtk.Entry(text=build, placeholder_text="cmake --build build")
         command.update_property([Gtk.AccessibleProperty.LABEL], ["Build command"])
         error = wrapped("", "accent")
-        if clone:
+        if version:
+            content.append(wrapped(f"{APP_NAME} closes and opens again with {version}. Running engines, your settings and your local changes stay. "
+                                   "If the new version cannot start, the one you have is put back.", "subtle"))
+        elif clone:
             content.append(label("Build command, run in the engine folder", "subtle"))
             content.append(command)
             content.append(wrapped("Pull only: new code, no compiling.   Pull and rebuild: new code, then this command in a terminal.\n"
@@ -1065,10 +1198,10 @@ class EngineApp(Gtk.Application):
                 GLib.idle_add(show, facts, f"Cannot compare: {exc}")
                 GLib.idle_add(show, who, "")
                 return  # without knowing the local changes nothing is updated
-            GLib.idle_add(show, facts, engine_review.summary(found))
+            GLib.idle_add(show, facts, engine_review.summary(found).replace("this engine", APP_NAME if version else "this engine"))
             if chat and not closed:
                 try:
-                    answer = chat.ask([engine_review.for_model(source, commits, found, launchers, MODELS, build, folder, limit)
+                    answer = chat.ask([engine_review.for_model(source, commits, found, launchers, MODELS, build, folder, limit, bool(version))
                                        for limit in engine_review.LIMITS], lambda text: GLib.idle_add(show, advice, text))
                     GLib.idle_add(answered, answer)
                     GLib.idle_add(show, who, f"Advice from {profile(server[0])[0]}. It can be wrong; the choice is yours.")
@@ -1087,7 +1220,9 @@ class EngineApp(Gtk.Application):
                 error.set_text("Enter the command that builds this engine.")
                 return
             dialog.destroy()
-            if result in (Gtk.ResponseType.OK, Gtk.ResponseType.APPLY):
+            if version and result == Gtk.ResponseType.APPLY:
+                self.update_app(version, commits[0])
+            elif result in (Gtk.ResponseType.OK, Gtk.ResponseType.APPLY):
                 self.update_engine(source, commits[0], launchers, wanted if result == Gtk.ResponseType.OK else "")
 
         def close(_):
@@ -1108,11 +1243,12 @@ class EngineApp(Gtk.Application):
                     raise RuntimeError(f"{profile(key)[0]} did not stop completely (PID {', '.join(map(str, left))}). Nothing was updated.")
             if users := engine_process.using(source.folder):
                 raise RuntimeError(f"Still running from {source.folder}: {', '.join(users[:4])}. Stop it first. Nothing was updated.")
-            return engine_update.update(source, commit.id, launchers)
+            return engine_update.update_engine(source, commit.id, launchers, bool(build))
 
         def done(result):
-            keep, ref = result
+            keep, _ = result
             self.updates[source.name] = ()
+            self.undoable = {**self.undoable, source.name: engine_update.last_updates().get(source.name)}
             self.render()
             text = f"{source.name} is now at {commit.short}. Copies of its launchers: {keep}"
             if build:
@@ -1120,14 +1256,81 @@ class EngineApp(Gtk.Application):
                     edit_categories(lambda categories, _: categories[source.name].update(build=build))
                     subprocess.Popen(engine_process.in_terminal(
                         shutil.which, f"Rebuild {source.name}", source.folder,
-                        ["bash", "-c", REBUILD, "rebuild", str(source.folder), build, ref]), start_new_session=True)
+                        ["bash", "-c", REBUILD, "rebuild", str(source.folder), build,
+                         sys.executable, str(APP_DIR / "engine_update.py"), source.name]), start_new_session=True)
                     text += "\nRebuilding in the terminal. Wait for it before you start the engine."
                 except (OSError, ValueError, KeyError) as exc:
                     text += f"\nThe rebuild did not start: {exc}"
             else:
-                text += "\nThe program itself is unchanged until you rebuild it."
+                text += "\nThe program itself is unchanged until you rebuild it. Undo update puts the code back."
             self.status.set_text(text)
         self.work(f"Updating {source.name}…", job, done)
+
+    def undo_update(self, name):
+        item = self.undoable.get(name)
+        launchers = [key for key in self.running if family(key) == name]
+
+        def job():
+            for key in launchers:
+                if left := engine_process.stop(key):
+                    raise RuntimeError(f"{profile(key)[0]} did not stop completely (PID {', '.join(map(str, left))}). Nothing was changed.")
+            if users := engine_process.using(Path(item["folder"])):
+                raise RuntimeError(f"Still running from {item['folder']}: {', '.join(users[:4])}. Stop it first. Nothing was changed.")
+            return engine_update.undo(name)
+
+        def done(ref):
+            self.undoable = {key: value for key, value in self.undoable.items() if key != name}
+            self.render()
+            self.status.set_text(f"{name} is as it was before the update. What changed since then is kept in git as {ref}.")
+        programs = (Path(item["keep"]) / "programs").is_dir()
+        self.ask(f"Undo the last update of {name}?",
+                 f"This puts back commit {item['before'][:9]}" + (
+                     ", your local changes from before the update, and the program that was built then." if programs else
+                     " and your local changes from before the update. " + (
+                         "No copy of the old program was found, so build it again afterwards." if item["built"] else
+                         "The program itself was not rebuilt by the update."))
+                 + (f"\n\nThis stops:\n{self.stopping_text(launchers)}" if launchers else "")
+                 + "\n\nLauncher scripts outside the engine's folder and models are not touched.",
+                 "Undo update", lambda: self.work(f"Undoing the update of {name}…", job, done))
+
+    def test_update(self, key, port):
+        """Ask an engine that was just rebuilt an easy question, and offer the way back if the answer is wrong."""
+        name = family(key)
+        self.undoable[name]["test"] = False
+        item = engine_update.last_updates().get(name)
+        if not item or not item["test"]:  # asked already
+            return
+        engine_update.remember(name, {**item, "test": False})
+        self.status.set_text(f"{name} was updated. Asking it a test question…")
+
+        def told(text, wrong=False):
+            self.status.set_text(text)
+            if wrong and self.undoable.get(name) and not self.busy:
+                self.ask(f"{name} gave a wrong answer", f"{text}\n\nSmall models can fail at this too. If it answered well before the update, undo it.",
+                         "Undo update…", lambda: GLib.idle_add(lambda: self.undo_update(name) and False))
+            return False
+
+        def job():
+            try:
+                answer, right = engine_review.test_question(port)
+            except Exception as exc:  # whatever a server answers
+                GLib.idle_add(told, f"The test question to {name} got no answer: {exc}")
+                return
+            GLib.idle_add(told, f"{name} answered the test question after its update correctly." if right else
+                          f"Asked “{engine_review.QUESTION}”, {name} answered: {answer[:200]}", not right)
+        threading.Thread(target=job, daemon=True).start()
+
+    def stopping_text(self, keys):
+        """What is about to be stopped, and whether it is answering someone right now."""
+        lines = []
+        for key in keys:
+            item = self.running[key]
+            found = chat_slots(item.port) if item.port and is_pyroclast(key) else None
+            busy = found[1] + found[2] if found else 0
+            lines.append(f"{describe(key)}  (" + (f"port {item.port}, " if item.port else "") + f"PID {item.pid})"
+                         + (f"\n⚠ It is answering {busy} chat{'s' if busy > 1 else ''} right now. Stopping cuts {'them' if busy > 1 else 'it'} off."
+                            if busy else ""))
+        return "\n".join(lines)
 
     def refresh_memory(self):
         for read, bar, percent, value in self.meters:
@@ -1159,6 +1362,9 @@ class EngineApp(Gtk.Application):
         serving = {key for key in running if running[key].port or key in self.served}
         if serving - self.served and self.status.get_text() == LOADING:
             self.status.set_text("")
+        for key in serving:
+            if running[key].port and self.undoable.get(family(key), {}).get("test"):
+                self.test_update(key, running[key].port)
         self.served = serving
         DESCRIBED.clear()
         DESCRIBED.update((key, imported_model(key)) for key in IMPORTS)
@@ -1168,6 +1374,8 @@ class EngineApp(Gtk.Application):
         if not force and state == self.state:
             return True
         self.state, self.running = state, running
+        if self.selected is None and favorites():
+            self.selected = FAVORITES
         if self.selected is None and running:
             self.selected = family(next(iter(running)))
         clear(self.server)
@@ -1211,8 +1419,27 @@ class EngineApp(Gtk.Application):
                 page = button(name, lambda url=url: self.open_page(url), "quiet")
                 page.set_tooltip_text(f"Open {url} in the browser")
                 row.append(page)
+        # A page the user named comes before the engine's own dashboard.
+        if not monitor_page(key, item.port) and (script := dashboard(key)):
+            watch = button("Monitor", lambda: self.open_dashboard(key), "quiet")
+            watch.set_tooltip_text(f"Open the dashboard that comes with {family(key)}\n{script}")
+            row.append(watch)
         row.append(button("Stop", lambda: self.change(None, (key,))))
         return row
+
+    def open_dashboard(self, key):
+        script = dashboard(key)
+        if key not in self.running or not script:
+            self.status.set_text("The engine or its dashboard is gone.")
+            return
+        port = self.running[key].port or engine_process.launcher_port(key, MODELS)
+        command = ["env", *([f"PYROCLAST_PORT={port}"] if port else []), sys.executable, str(script)]
+        try:
+            if script.name != "dashboard.py":  # draws in a terminal
+                command = engine_process.in_terminal(shutil.which, f"Monitor {family(key)}", script.parent.parent, command)
+            subprocess.Popen(command, cwd=script.parent.parent, start_new_session=True)
+        except OSError as exc:
+            self.status.set_text(str(exc))
 
     def open_page(self, url):
         Gtk.UriLauncher.new(url).launch(self.window, None, None)
@@ -1223,10 +1450,14 @@ class EngineApp(Gtk.Application):
         groups = {name: [] for name in CATEGORIES}
         for key in IMPORTS:
             groups.setdefault(family(key), []).append(key)
-        if self.selected not in groups:
+        starred = favorites()
+        if self.selected not in groups and not (self.selected == FAVORITES and starred):
             self.selected = next(iter(sorted(groups, key=group_order)), None)
-        for area in self.nav, self.head, self.news, self.rows:
+        for area in self.top, self.nav, self.head, self.news, self.rows:
             clear(area)
+        self.stars = {}
+        if starred:
+            self.top.append(self.favorites_entry(starred))
         for name, keys in sorted(groups.items(), key=lambda group: group_order(group[0])):
             item = button("", lambda n=name: self.select(n),
                           "nav chosen" if name == self.selected else "nav")
@@ -1268,19 +1499,25 @@ class EngineApp(Gtk.Application):
             start.append(first)
             self.rows.append(start)
             return
-        ids = tuple(groups[self.selected])
-        self.head.append(emblem(self.selected, 35))
-        self.head.append(label(self.selected, "heading", True))
+        chosen = self.selected == FAVORITES
+        ids = tuple(starred if chosen else groups[self.selected])
+        self.head.append(star_image(35) if chosen else emblem(self.selected, 35))
+        self.head.append(label("Favorites" if chosen else self.selected, "heading", True))
         self.update_rows(self.selected)
+        if self.undoable.get(self.selected):
+            back = button("Undo update…", lambda n=self.selected: self.undo_update(n), "quiet")
+            back.set_tooltip_text("Put back the code and the program from before the last update")
+            self.head.append(back)
         if self.selected in CATEGORIES:
             self.head.append(button("Import launcher…", lambda n=self.selected: self.import_launcher(n)))
             self.head.append(button("Edit engine…", lambda n=self.selected: self.edit_engine(n), "quiet"))
-        self.head.append(self.trash(ids, self.selected, self.selected))
+        if not chosen:
+            self.head.append(self.trash(ids, self.selected, self.selected))
         if not ids:
             empty = box(pad=14)
             empty.append(label(f"No launchers yet. Choose Import launcher… to add a script that starts {self.selected}.", "subtle"))
             self.rows.append(empty)
-        listed = sorted(ids, key=profile)
+        listed = ids if chosen else sorted(ids, key=profile)
         slots = any(takes_slots(k) or launcher_slots(k, MODELS) for k in listed)
         columns = {}
 
@@ -1299,6 +1536,10 @@ class EngineApp(Gtk.Application):
             row.set_size_request(-1, 40)
             self.rows.append(row)
             name, detail = profile(key)
+            row.append(self.star(key, name))
+            if chosen:  # launchers of different engines
+                row.append(emblem(family(key), 28))
+                detail = f"{family(key)}  ·  {detail}"
             info = box(True, 3)
             info.set_valign(Gtk.Align.CENTER)
             info.set_hexpand(True)
@@ -1363,7 +1604,45 @@ class EngineApp(Gtk.Application):
                 go.set_sensitive(ready and not self.pending[0])
                 go.set_valign(Gtk.Align.CENTER)
                 place(row, "action", go)
-            place(row, "trash", self.trash((key,), "  ·  ".join((family(key), *profile(key)))))
+            if not chosen:  # the star takes it off this page; removing it from the app belongs to its engine's page
+                place(row, "trash", self.trash((key,), "  ·  ".join((family(key), *profile(key)))))
+
+    def favorites_entry(self, keys):
+        """The page Favorites in the list of engines."""
+        item = button("", lambda: self.select(FAVORITES), "nav chosen" if self.selected == FAVORITES else "nav")
+        item.set_margin_bottom(10)
+        line = box(gap=10)
+        line.append(star_image(32))
+        line.append(label("Favorites", expand=True))
+        if any(key in self.running for key in keys):
+            line.append(label("●", "accent"))
+        line.append(label(str(len(keys)), "subtle metric"))
+        item.set_child(line)
+        return item
+
+    def star(self, key, name):
+        """Puts a launcher on the page Favorites, or takes it off."""
+        on = key in STARRED
+        star = button("", lambda: self.choose_favorite(key, not on), "quiet star starred" if on else "quiet star")
+        star.set_icon_name("starred-symbolic" if on else "non-starred-symbolic")
+        does = "Remove from Favorites" if on else "Add to Favorites"
+        star.set_tooltip_text(does)
+        star.update_property([Gtk.AccessibleProperty.LABEL], [f"{does}: {name}"])
+        self.stars[key] = star
+        return star
+
+    def choose_favorite(self, key, on):
+        try:
+            save_favorite(key, on)
+        except OSError as exc:
+            self.status.set_text(f"Could not save the favorite: {exc}")
+            return
+        if self.selected == FAVORITES and not favorites():
+            self.selected = family(key)
+        self.render()
+        if key in self.stars:  # drawn again; the keyboard goes on from here
+            self.stars[key].grab_focus()
+        self.status.set_text(f"{profile(key)[0]} is " + ("now in Favorites." if on else "no longer in Favorites."))
 
     def trash(self, keys, name, category=None):
         """Takes an entry, or an engine with all its entries, off the list. Never deletes files."""
@@ -1825,8 +2104,7 @@ class EngineApp(Gtk.Application):
                 if left := engine_process.stop(key):
                     raise RuntimeError(f"{profile(key)[0]} did not stop completely (PID {', '.join(map(str, left))}). Check its terminal.")
 
-        what = "\n".join(f"{describe(key)}  (" + (f"port {item.port}, " if item.port else "") + f"PID {item.pid})"
-                         for key, item in known.items())
+        what = self.stopping_text(known)
         self.ask(f"Switch to {describe(target)}?" if target else "Stop engine?",
                  f"This stops:\n{what}\n\nRequests it is answering now are interrupted.", "Switch" if target else "Stop",
                  lambda: self.work("Stopping engine…", stop,
@@ -1854,5 +2132,13 @@ class EngineApp(Gtk.Application):
         self.status.set_text(LOADING)
 
 
+def main():
+    app = EngineApp()
+    code = app.run()
+    if app.again:
+        os.execv(sys.executable, [sys.executable, str(APP_DIR / "tokenburner.py")])
+    return code
+
+
 if __name__ == "__main__":
-    raise SystemExit(EngineApp().run())
+    raise SystemExit(main())

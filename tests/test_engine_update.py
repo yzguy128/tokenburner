@@ -66,6 +66,64 @@ class UpdateTests(unittest.TestCase):
             eu.mark_installed(source, found[0].id)
             self.assertEqual(eu.new_commits(source), ())
 
+    def test_undo_brings_back_code_changes_submodules_and_programs(self):
+        root = self.mine.parent
+        sub = root / "sub"
+        sub.mkdir()
+        sh(sub, "init", "-q", "-b", "main")
+        (sub / "part").write_text("old part")
+        sh(sub, "add", "-A")
+        sh(sub, "commit", "-q", "-m", "Part")
+        allow = "-c", "protocol.file.allow=always"
+        sh(self.dev, *allow, "submodule", "add", "-q", str(sub), "sub")
+        (self.dev / ".gitignore").write_text("build/\n")
+        (self.dev / "notes").write_text("a\n")
+        self.publish("two\n", "Second")
+        sh(self.mine, "pull", "-q")
+        sh(self.mine, *allow, "submodule", "update", "-q", "--init")
+        (sub / "part").write_text("new part")
+        sh(sub, "commit", "-q", "-am", "New part")
+        sh(self.dev / "sub", *allow, "pull", "-q", "origin", "main")
+        self.publish("three\n", "Third")
+        build = self.mine / "build"
+        (build / "bin").mkdir(parents=True)
+        (build / "CMakeCache.txt").write_text("")
+        server, library, link = build / "bin/server", build / "bin/libx.so.1", build / "bin/libx.so"
+        for file in server, library:
+            file.write_bytes(b"\x7fELF old")
+        server.chmod(0o755)
+        link.symlink_to("libx.so.1")
+        (build / "bin/data.o").write_bytes(b"\x7fELF object")
+        (self.mine / "notes").write_text("mine\n")
+        source = replace(eu.watched("Mine", str(self.mine), "github.com/a/b"), url=str(self.dev))
+        with patch.object(eu, "BACKUPS", root / "backups"), patch.object(eu, "LAST", root / "last.json"):
+            self.assertIsNone(eu.undoable("Mine"))
+            eu.fetch(source)
+            keep, _ = eu.update_engine(source, eu.new_commits(source)[0].id, (), True)
+            self.assertEqual(sorted(p.name for p in (keep / "programs/build/bin").iterdir()), ["libx.so", "libx.so.1", "server"])
+            # What the build does
+            sh(self.mine, *allow, "submodule", "update", "-q")
+            server.write_bytes(b"\x7fELF new")
+            library.write_bytes(b"\x7fELF new")
+            eu.built("Mine")
+            self.assertTrue(eu.undoable("Mine")["test"])
+            (self.mine / "code").write_text("edited since\n")
+            self.assertEqual((self.mine / "sub/part").read_text(), "new part")
+            ref = eu.undo("Mine")
+            self.assertEqual([(self.mine / name).read_text() for name in ("code", "notes", "sub/part")], ["two\n", "mine\n", "old part"])
+            self.assertEqual((server.read_bytes(), library.read_bytes(), link.is_symlink(), server.stat().st_mode & 0o777),
+                             (b"\x7fELF old", b"\x7fELF old", True, 0o755))
+            self.assertEqual(sh(self.mine, "status", "--porcelain"), "M notes")
+            self.assertEqual(sh(self.mine, "show", ref + ":code"), "edited since")
+            self.assertFalse((keep / "programs").exists())
+            self.assertIsNone(eu.undoable("Mine"))
+            with self.assertRaisesRegex(RuntimeError, "cannot be undone"):
+                eu.undo("Mine")
+            # Not after a pull by hand
+            eu.update_engine(source, eu.new_commits(source)[0].id)
+            sh(self.mine, "commit", "-q", "--allow-empty", "-m", "own")
+            self.assertIsNone(eu.undoable("Mine"))
+
     def test_origin_of_a_folder(self):
         self.assertEqual(eu.origin(self.mine), "")  # not on GitHub
         self.assertEqual(eu.origin(self.dev), "")

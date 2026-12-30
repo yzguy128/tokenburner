@@ -5,7 +5,7 @@ Start, stop and switch llama.cpp, vLLM, or anything else you start with a Bash s
 See what is new on GitHub, let your own model compare it with your local changes, then update.<br>
 For Linux, with AMD and NVIDIA cards.</p>
 
-<p align="center"><img src="docs/main.png" alt="The main window: engines on the left, their models on the right, memory at the bottom" width="860"></p>
+<p align="center"><img src="docs/main.png" alt="The main window: favorites and engines on the left, the models on the right, memory at the bottom" width="860"></p>
 
 ## Why we made it
 
@@ -19,26 +19,36 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 
 - **One list for all your models.** The app reads the model, quant, drafter, GPU layout and port from each
   launcher script, without running it.
+- **Favorites.** Click the star next to a model. Your favorites of all engines get a page of their own, which opens first,
+  so the model you use most is one click away.
 - **Sorted for you.** Import a launcher on an engine's page. If the script starts another engine in your list, the app
   tells you and puts it there instead.
 - **Start, stop and switch.** Switch stops the running engine, waits until it is gone, and starts the next one.
 - **Any port.** The app follows the engines it started on whatever port they use, and finds them again
   after you close and reopen it.
 - **Web pages when there are any.** Open appears once the engine's port serves a web page. Name a monitor page for an engine,
-  such as `/metrics` or a Grafana address, and a Monitor button appears when that page answers.
+  such as `/metrics` or a Grafana address, and a Monitor button appears next to the running engine when that page answers.
+  Engines with a dashboard of their own get the button without a setting; this works with Pyroclast for now.
 - **Slots.** Set 1 to 16 chats at once with a slider next to a model, for every launcher that uses `TOKENBURNER_SLOTS`.
   For the others, the app shows the number it finds in the script.
 - **GPU layout at a glance.** Red cards for AMD, green for NVIDIA; `||` means tensor parallel and `+` means layer split.
 - **Labels.** A broken chain marks models labelled as uncensored, a magnifying glass with a cut chain those labelled as abliterated.
 - **Live memory.** System RAM, and the memory of up to four graphics cards.
 - **Update notices.** Give an engine its GitHub address and the app lists new commits.
-- **Tells you about its own updates.** Once a day it asks GitHub for a newer Tokenburner and shows a button to the download page.
+- **Tells you about its own updates.** Once a day it asks GitHub for a newer Tokenburner. See what is new, then let the app
+  update and restart itself.
 - **Updates with advice from your own model.** The model you are running compares the new commits with your local changes
   and launchers. Then you choose: pull only, pull and rebuild, or leave it. Nothing is sent to an online AI.
+- **Undo an engine update.** Before a rebuild the app keeps a copy of the program you have. One click puts the program, the code and
+  your local changes back. If the rebuild fails, the terminal offers it right away.
+- **A test question after a rebuild.** The first time the rebuilt engine runs, the app asks it an easy sum. If the answer is wrong, it offers
+  to undo the update.
 
 | Import a launcher | Add or edit an engine |
 |---|---|
 | ![The import window shows the engine, model and port, and that another launcher uses the same model](docs/import.png) | ![The engine window with name, folder, GitHub address and logo](docs/engine.png) |
+
+<p align="center"><img src="docs/favorites.png" alt="The Favorites page with models of two engines" width="860"></p>
 
 <p align="center"><img src="docs/switch.png" alt="The question shown before switching to another model" width="560"></p>
 
@@ -55,6 +65,8 @@ Tokenburner puts all of that in one window. You keep your own engines and script
   the same content is pointed out, and a folder can belong to only one engine.
 - **A running launcher cannot be removed** from the list.
 - **Port check.** Start is refused when the script's port is taken, and the app names the program that has it.
+- **A warning before you cut off a chat.** Stop and Switch tell you when the engine is answering someone right now. This works with
+  Pyroclast for now.
 - **Stop only ends its own.** Only processes that belong to the chosen launcher are ended.
 - **Updates keep what is yours.** Launchers are copied first, and local changes and commits are kept. If they conflict
   with the update, everything is put back as it was. The model only gives advice; it cannot run anything.
@@ -109,12 +121,16 @@ Or let your AI assistant do it: point it at this folder and ask it to follow [AG
 
 ### Update Tokenburner
 
-The app shows a button when a new release is out. It never updates itself. Close the app first; engines that run keep running.
+The app shows a button when a new release is out. It opens the list of what is new; choose **Update…** there, and the app
+fetches the release, installs it and restarts. Nothing is installed before you choose it. Engines that run keep running, and your settings and
+your own changes to the app stay. If your changes conflict with the release, or the new version cannot start, the one you have is put back.
 
-- From the zip: unzip the new one and copy its files over your Tokenburner folder.
-- From git: run `git pull` in the folder.
+The app needs `git` for this. A copy from the zip becomes a git clone with the first update.
 
-Your settings are kept elsewhere, so they stay. Set `TOKENBURNER_NO_RELEASE_CHECK=1` to turn the check off.
+**From 1.2 or older** you update by hand once: close the app, then unzip the new release and copy its files over your Tokenburner folder,
+or run `git pull` if you cloned it.
+
+Set `TOKENBURNER_NO_RELEASE_CHECK=1` to turn the check off.
 
 ## First steps
 
@@ -158,14 +174,18 @@ More slots need more graphics memory or leave less context for each chat, depend
 - The app can update engines that are git clones. For any other install it only lists the commits, counting from the day
   you add the address.
 - **Pull and rebuild** runs the build command shown in the window. The app suggests one for CMake and Cargo builds; for others
-  you enter it once. If a rebuild fails, the new code stays; the state before is kept in git under `refs/tokenburner/backup/`.
+  you enter it once. The code from before
+  is also kept in git under `refs/tokenburner/backup/`.
+- **Undo update** goes back one update, as long as you have not pulled or committed in the engine's folder since. It keeps the programs of CMake and
+  Cargo builds; anything else has to be built again after the undo.
 - For the advice, the running engine needs an OpenAI-compatible chat (`/v1/chat/completions`) without an API key.
   Use **Copy instructions** to hand the job to a coding assistant instead.
-- Copies of launchers from before an update are in `~/.local/share/tokenburner/backups`.
+- Copies of launchers and programs from before an update are in `~/.local/share/tokenburner/backups`.
 - Docker: use `docker run` without `-d`. A detached container belongs to the Docker service, so the app cannot follow or stop it.
 - Engines started with `sudo` belong to another user and are not followed.
 - Settings are in `~/.config/tokenburner`. Set `TOKENBURNER_MODELS` if your models are not in `~/models`.
-- [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast) gets an extra: the number of busy slots.
+- [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast) gets some extras: the number of busy slots, a warning
+  before you stop it in the middle of a chat, and a button for its own dashboard.
 
 ## What has been tested
 

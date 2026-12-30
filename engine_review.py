@@ -7,6 +7,7 @@ import json
 import re
 import shlex
 import socket
+import time
 from pathlib import Path
 
 from engine_update import UPSTREAM, git
@@ -82,11 +83,14 @@ def places(source, commits, launchers, models, build, folder):
     return "\n".join(lines)
 
 
-def for_model(source, commits, found, launchers, models, build, folder, limit=LIMITS[0]):
-    """The instructions for a model that can only answer."""
-    parts = ["You help the user of a local LLM engine decide about an update. You cannot run commands or change files: "
+def for_model(source, commits, found, launchers, models, build, folder, limit=LIMITS[0], app=False):
+    """The instructions for a model that can only answer. app: the update is for Tokenburner itself."""
+    parts = [("You help the user of Tokenburner, an app that starts local LLM engines, decide about an update of the app itself. " if app else
+              "You help the user of a local LLM engine decide about an update. ") +
+             "You cannot run commands or change files: "
              "only write your advice. Tokenburner makes the update after the user has chosen.",
-             places(source, commits, launchers, models, build, folder), RULES]
+             "\n".join((f"App: {source.name}", f"New commit: {commits[0].id} \"{commits[0].title}\"", f"App folder: {folder}")) if app else
+             places(source, commits, launchers, models, build, folder) + "\n\n" + RULES]
     used = sorted({flag for path in launchers for flag in flags(path)})
     if used:
         parts.append("Options the launchers use: " + " ".join(used[:120]))
@@ -107,6 +111,13 @@ def for_model(source, commits, found, launchers, models, build, folder, limit=LI
     else:
         data.append("The engine is no git clone, so its local changes are not known.")
     parts.append("=== DATA ===\n" + "\n\n".join(data) + "\n=== END OF DATA ===")
+    if app:
+        parts.append("""Answer in plain text without Markdown, in at most 200 words:
+1. What the update brings that matters to this user.
+2. Local changes: compare them with the update. Name each file that may conflict or whose change is now unnecessary.
+3. Your advice: "Update" or "Wait".
+Say what you are unsure of. Do not claim that you did or checked anything beyond this text.""")
+        return "\n\n".join(parts)
     parts.append("""Answer in plain text without Markdown, in at most 250 words:
 1. What the update brings that matters to this user.
 2. Local changes: compare them with the update. Name each file that may conflict or whose change is now unnecessary.
@@ -132,6 +143,23 @@ def for_agent(source, commits, launchers, models, build, folder):
         parts.append("The engine is no git clone. First find out how it was installed, tell me how you would update it, "
                      "and wait for my permission before changing anything.")
     return "\n\n".join(parts)
+
+
+QUESTION = "What is 17 + 25? Answer with the number only."
+
+
+def test_question(port, patience=600):
+    """Ask an engine something easy. Returns its answer and whether that is right."""
+    end = time.monotonic() + patience
+    while True:
+        try:
+            answer = Chat(port).ask([QUESTION], lambda _: None)
+            return answer, bool(re.search(r"(?<!\d)42(?!\d)", answer))
+        except (OSError, RuntimeError, http.client.HTTPException) as exc:
+            # Some engines open their port while they still load the model.
+            if not ("refused: 503" in str(exc) or isinstance(exc, ConnectionError)) or time.monotonic() > end:
+                raise
+        time.sleep(3)
 
 
 class Chat:
