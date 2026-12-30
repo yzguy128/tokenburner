@@ -1,0 +1,1712 @@
+#!/usr/bin/env python3
+"""A control panel for local LLM engines: start, stop, switch and watch the Bash launchers you import."""
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
+
+import engine_page
+import engine_process
+import engine_review
+import engine_update
+from engine_detect import detect_engine
+from engine_gpu import script_layout
+from engine_model import describe_model, freed_model, launcher_files, launcher_slots
+
+APP_NAME = "Tokenburner"
+APP_ID = "io.github.tokenburner"
+APP_DIR = Path(__file__).resolve().parent
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "tokenburner"
+MODELS = Path(os.environ.get("TOKENBURNER_MODELS") or Path.home() / "models")
+POLL_SECONDS = 3
+UPDATE_SECONDS = 3600  # between looks at the engines' repositories
+
+IMPORT_FILE = CONFIG / "launchers.json"
+CATEGORY_FILE = CONFIG / "engines.json"  # added engines, and which engine each launcher belongs to
+SLOTS_FILE = CONFIG / "slots.json"  # slots, for the launchers where the user chose
+MOST_SLOTS = 16  # the end of the slider; an engine may allow fewer
+SLOT_SETTINGS = "TOKENBURNER_SLOTS", "PYROCLAST_SLOTS"  # what a script may use to receive the choice
+LOGO_DIR = CONFIG / "logos"
+ENGINE_ICONS = APP_DIR / "icons/engines"  # to choose from, for engines without a logo of their own
+OTHER = "Other"
+# $1 folder, $2 command, $3 git's name for the state before the update
+REBUILD = '''cd -- "$1" || exit 1
+printf '%s\\n\\n' "$2"
+if bash -c "$2"; then printf '\\nThe rebuild is done. You can start the engine again.\\n'
+else printf '\\nThe rebuild FAILED. The new code is in place, but the program may be old or incomplete.\\nYour code before the update is kept in git as %s\\n' "$3"; fi
+read -rp "Press Enter to close."'''
+LOADING = "Loading in the terminal. Check there for startup details."
+
+IMPORTS = set()
+CATEGORIES = {}  # name -> {"logo": file name in LOGO_DIR or "", "match": [lowercase names], "repo": GitHub address or "", "build": command or "",
+                 # "monitor": address of a web page or ""}
+ASSIGNED = {}    # launcher -> category
+DESCRIBED = {}   # launcher -> what refresh() last read from it
+
+
+def load_imports():
+    try:
+        items = json.loads(IMPORT_FILE.read_text())
+    except FileNotFoundError:
+        return set()
+    if not isinstance(items, list) or not all(
+            isinstance(p, str) and p.startswith("/") and p.endswith(".sh") and "\0" not in p
+            for p in items):
+        raise ValueError("Invalid imported launcher list")
+    return set(items)
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as out:
+        temp = Path(out.name)
+        try:
+            json.dump(data, out, indent=2)
+            out.flush()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def save_imports(paths):
+    write_json(IMPORT_FILE, sorted(paths))
+    IMPORTS.clear()
+    IMPORTS.update(paths)
+
+
+def load_categories():
+    try:
+        data = json.loads(CATEGORY_FILE.read_text())
+    except FileNotFoundError:
+        return {}, {}
+    try:
+        categories, assigned = data["categories"], data["assigned"]
+        valid = all(isinstance(c["logo"], str) and Path(c["logo"]).name == c["logo"]
+                    and all(isinstance(m, str) and m for m in c["match"])
+                    and isinstance(c.get("repo", ""), str) and isinstance(c.get("build", ""), str)
+                    and isinstance(c.get("monitor", ""), str)
+                    for c in categories.values()) and all(
+                        isinstance(v, str) for v in assigned.values())
+    except (AttributeError, KeyError, TypeError):
+        valid = False
+    if not valid:
+        raise ValueError(f"Invalid engine category file: {CATEGORY_FILE}")
+    return categories, assigned
+
+
+def edit_categories(change):
+    """Apply change(categories, assigned) to the saved copy, then to memory."""
+    categories, assigned = load_categories()
+    change(categories, assigned)
+    write_json(CATEGORY_FILE, {"categories": categories, "assigned": assigned})
+    for live, saved in ((CATEGORIES, categories), (ASSIGNED, assigned)):
+        live.clear()
+        live.update(saved)
+
+
+def engine_names():
+    return sorted(CATEGORIES, key=str.lower)
+
+
+def watched_source(name, match, repo):
+    """Where to look for new commits of an added engine, or None without an address."""
+    folder = next((word for word in match if word.startswith("/")), None)
+    return engine_update.watched(name, folder, repo) if repo else None
+
+
+def update_sources():
+    """The repositories to look at: those of the engines with an address."""
+    added = (watched_source(name, item["match"], item.get("repo", "")) for name, item in CATEGORIES.copy().items())
+    return tuple(filter(None, added))
+
+
+def detected_family(path):
+    """Category the script's own commands point to, or Other."""
+    return detect_engine(path, {name: item["match"] for name, item in CATEGORIES.items()}, {}, MODELS) or OTHER
+
+
+def save_logo(source):
+    """Copy a picture into the app, so moving the original does no harm."""
+    source = Path(source)
+    svg = source.suffix.lower() == ".svg"
+    # Decoding also proves that the file is a picture GTK can show.
+    picture = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(source), 256, 256, True)
+    LOGO_DIR.mkdir(parents=True, exist_ok=True)
+    target = LOGO_DIR / f"logo-{time.time_ns()}{'.svg' if svg else '.png'}"
+    if svg:
+        shutil.copyfile(source, target)
+    else:
+        picture.savev(str(target), "png", [], [])
+    return target.name
+
+
+def save_engine(old, name, words, logo_source, launcher=None, repo="", monitor=""):
+    """Add a category, or change old. logo_source None keeps the logo, "" clears it."""
+    engine_update.github(repo)  # refuses anything but a GitHub address
+    monitor = engine_page.address(monitor)
+    name = " ".join(name.split())
+    if not name:
+        raise ValueError("Enter a name.")
+    taken = {n.lower() for n in (*engine_names(), OTHER) if n != old}
+    if name.lower() in taken:
+        raise ValueError(f"{name} already exists.")
+    match = {w.strip() for w in words.split(",") if w.strip()}
+    match = sorted({os.path.abspath(os.path.expanduser(w)) if w.startswith(("/", "~")) else w.lower() for w in match})
+    if not match:
+        match = sorted({name.lower().replace(" ", mark) for mark in ("-", "_", "")})
+    for word in match:
+        if word.startswith("/"):
+            if not Path(word).is_dir():
+                raise ValueError(f"Folder not found: {word}")
+            owner = next((n for n, item in CATEGORIES.items() if n != old and any(
+                w.startswith("/") and os.path.realpath(w) == os.path.realpath(word) for w in item["match"])), None)
+            if owner:
+                raise ValueError(f"This folder already belongs to the engine {owner}.")
+            if Path(word) in (Path("/"), Path.home(), MODELS):
+                raise ValueError(f"{word} holds more than one engine. Choose the engine's own folder.")
+        elif re.search(r"[\s/]", word):
+            raise ValueError("Choose a folder, or enter single program names without spaces or slashes.")
+    previous = CATEGORIES[old]["logo"] if old else ""
+    logo = previous if logo_source is None else save_logo(logo_source) if logo_source else ""
+
+    def change(categories, assigned):
+        if old:
+            categories.pop(old, None)
+            for path, category in assigned.items():
+                if category == old:
+                    assigned[path] = name
+        categories[name] = {"logo": logo, "match": match, "repo": repo.strip(), "monitor": monitor,
+                            "build": CATEGORIES[old].get("build", "") if old else ""}
+        if launcher:
+            assigned[launcher] = name
+    try:
+        edit_categories(change)
+    except (OSError, ValueError):
+        if logo and logo != previous:
+            (LOGO_DIR / logo).unlink(missing_ok=True)
+        raise
+    if previous and previous != logo:
+        (LOGO_DIR / previous).unlink(missing_ok=True)
+    return name
+
+
+def family(key):
+    return ASSIGNED.get(key) or detected_family(key)
+
+
+def script_text(key):
+    try:
+        path = Path(key)
+        return path.read_text() if path.is_file() and path.stat().st_size <= 1024 * 1024 else ""
+    except (OSError, UnicodeError):
+        return ""
+
+
+def engine_folder(key):
+    """The engine folder a launcher names itself, read from common ways to write one. The script is not run."""
+    path, text = Path(key), script_text(key)
+    base = path.parent
+    if re.search(r'^SCRIPT_DIR=.*dirname.*/\.\.', text, re.M):
+        base = base.parent
+    match = re.search(
+        r'^(?:export\s+)?(?:(?:\w+_)?REPO|ENGINE_DIR)=["\']?'
+        r'(?:\$\{\w+:-)?((?:\$\{SCRIPT_DIR\}|[^}"\'\n#])+)', text, re.M)
+    if match:
+        folder = re.sub(r'\$(?:SCRIPT_DIR\b|\{SCRIPT_DIR\})', lambda _: str(base), match[1])
+        if "$" not in folder:
+            return Path(os.path.abspath(path.parent / os.path.expanduser(folder.strip())))
+    match = re.search(r'^\s*(?:exec\s+)?["\']?(/[^\n"\']+?)/(?:build/bin/llama-server|'
+                      r'target/release/pyroclast|build[^/\s]*/strata|strata|llama-server|pyroclast)'
+                      r'(?=["\'\s]|$)', text, re.M)
+    return Path(match[1]) if match else None
+
+
+def is_pyroclast(key):
+    """Pyroclast finds drafters by itself and tells how many chats it answers."""
+    folder = engine_folder(key)
+    return bool(folder and (folder / "target/release/pyroclast").is_file())
+
+
+def takes_slots(key):
+    """Whether the script passes the chosen number of slots on to the engine."""
+    code = re.sub(r"(^|\s)#.*", "", script_text(key), flags=re.M)
+    return any(re.search(r"\$\{?" + name + r"\b", code) for name in SLOT_SETTINGS)
+
+
+def slots_text(n):
+    return f"{n} slot{'s' if n > 1 else ''}"
+
+
+def load_slots():
+    """Slots by launcher. A damaged file only loses the choices."""
+    try:
+        saved = json.loads(SLOTS_FILE.read_text())
+        return {key: n for key, n in saved.items() if type(n) is int and 1 <= n <= 9999}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def profile(key):
+    title, details = DESCRIBED.get(key) or imported_model(key) or (Path(key).stem, "")
+    return title, details or str(Path(key).parent)
+
+
+def imported_model(key):
+    """(title, details) read from a launcher, or None."""
+    return describe_model(key, MODELS, (), is_pyroclast(key))
+
+
+def loaded_files(key):
+    """{"Model" | "Draft" | "Vision": files} that a launcher loads."""
+    return launcher_files(key, MODELS, {}, is_pyroclast(key)) or {}
+
+
+def same_model(key):
+    """The other launchers in the list that load the same model files."""
+    files = {os.path.realpath(p) for p in loaded_files(key).get("Model", ())}
+    return [other for other in sorted(IMPORTS) if other != key and files
+            and files & {os.path.realpath(p) for p in loaded_files(other).get("Model", ())}]
+
+
+def already_imported(path):
+    """The launcher in the list that is this file, also through a link, or None."""
+    return next((key for key in IMPORTS if os.path.realpath(key) == os.path.realpath(path)), None)
+
+
+def import_target(path, page):
+    """The engine a script imported on an engine's page belongs to: the one it starts, or else that page's."""
+    found = detected_family(path)
+    return found if found != OTHER else page
+
+
+def import_text(path, page):
+    """What is known about a script before it is imported on an engine's page, and what in the list resembles it."""
+    found = detected_family(path)
+    lines = [f"Engine: {page}" if found == page else
+             f"Engine: the script does not show which one it starts, so it is added to {page}" if found == OTHER else
+             f"Engine: this script starts {found}, not {page}, so it is added to {found}"]
+    model = imported_model(path)
+    lines.append("Model: " + ("  ·  ".join(p for p in model if p) if model else "none found, so the list shows the script's name"))
+    port = engine_process.launcher_port(path, MODELS)
+    lines.append(f"Port: {port or 'none found, so it is shown once the engine runs'}")
+    slots = launcher_slots(path, MODELS)
+    lines.append(f"Slots: {slots or 'none found, so the engine decides'}" + (
+        ". You can change them with a slider." if takes_slots(path) else ", fixed in the script." if slots else ""))
+
+    def names(keys):
+        return ", ".join(f"{profile(key)[0]} ({Path(key).name})" for key in keys)
+    copies = [key for key in sorted(IMPORTS) if script_text(path) and script_text(key) == script_text(path)]
+    if copies:
+        lines.append(f"\nThe list already has a launcher with the same content: {names(copies)}")
+    elif shared := same_model(path):
+        lines.append(f"\nThe same model is already used by: {names(shared)}")
+    return "\n".join(lines)
+
+
+def engine_versions(folders):
+    """{folder: (short commit, "+" with local edits, title, age)} of the folders that are git clones."""
+    found = {}
+    for folder in folders:
+        try:
+            if not (folder / ".git").exists():
+                continue
+            def git(*args):
+                return subprocess.run(["git", "--no-optional-locks", "-C", str(folder), *args], capture_output=True,
+                                      text=True, errors="replace", timeout=20, check=True).stdout.strip()
+            short, title, age = git("log", "-1", "--format=%h%x01%s%x01%cr").split("\x01")
+            found[folder] = short, "+" if git("status", "--porcelain", "-uno") else "", title, age
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+    return found
+
+
+def category_folders(name, keys):
+    """[(label, folder)] of the engines behind one page."""
+    chosen = [Path(word) for word in CATEGORIES.get(name, {}).get("match", ()) if word.startswith("/")]
+    return [(folder.name, folder) for folder in dict.fromkeys([*chosen, *map(engine_folder, keys)]) if folder]
+
+
+def remove_entries(keys, category=None):
+    """Take launchers, and an engine, off the app's lists. Changes nothing else on disk."""
+    save_imports(load_imports() - set(keys))
+
+    def change(categories, assigned):
+        categories.pop(category, None)
+        for path in [p for p, name in assigned.items() if p in keys or name == category]:
+            del assigned[path]
+    edit_categories(change)
+
+
+def removal_text(keys, category=None):
+    """What removing launchers, or an engine with its launchers, takes away, what stays, and how to undo it."""
+    names = sorted(Path(key).name for key in keys)
+    if not category:
+        return (f"Removed from the list: {', '.join(names)}\n\nKept on disk: the launcher script, the engine and the model.\n\n"
+                f"To undo this, import the script again on the page of {family(keys[0])}.")
+    listed = "\n".join(f"•  {name}" for name in names[:10]) + (f"\n•  and {len(names) - 10} more" if len(names) > 10 else "")
+    own = f"its {len(names)} launchers" if len(names) > 1 else "its launcher"
+    lines = ["Removed from the list: " + (f"the engine and {own}\n{listed}" if names else "the engine. It has no launchers.")]
+    item = CATEGORIES.get(category, {})
+    lost = [what for field, what in (("logo", "logo"), ("repo", "GitHub address"), ("monitor", "monitor page"), ("build", "build command"))
+            if item.get(field)]
+    if lost:
+        lines.append("Forgotten: its " + (", ".join(lost[:-1]) + " and " if lost[1:] else "") + lost[-1])
+    lines.append("Kept on disk: the engine's folder, launcher scripts and models.")
+    lines.append("To undo this, " + ("add the engine again" + (" and import its launchers on its page." if names else ".") if category != OTHER else
+                                     "import the scripts again on an engine's page."))
+    return "\n\n".join(lines)
+
+
+def chat_slots(port):
+    """(chats the running Pyroclast answers at once, how many it answers now, how many wait), or None if it does not say."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/stats", timeout=1) as answer:
+            stats = json.load(answer)
+        slots, active = stats["slots"], stats["active"]
+        busy = sum(a["state"] != "idle" for a in stats["agents"]) if slots > 1 else min(active, 1)
+        return slots, busy, max(0, active - busy)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def chats_text(found):
+    if not found:
+        return ""
+    slots, busy, waiting = found
+    return (f"{slots} slot{'s' if slots > 1 else ''} · {busy} busy"
+            + (f" · {waiting} waiting" if waiting else ""))
+
+
+def gpu_layout(key):
+    """GPU count and distribution mode a launcher asks for."""
+    return script_layout(Path(key), MODELS)
+
+
+GPU_MAKERS = {"nvidia": ("0x10de", r"cuda|nvidia"), "amd": ("0x1002", r"\brocm|\bhip_|\brocr_|\bhsa_")}  # PCI number, words in scripts
+
+
+def gpu_makers(drm=Path("/sys/class/drm")):
+    """Which of the supported makers' cards this computer has."""
+    numbers = set()
+    for file in drm.glob("renderD*/device/vendor"):
+        try:
+            numbers.add(file.read_text().strip())
+        except OSError:
+            continue
+    return [name for name, (number, _) in GPU_MAKERS.items()
+            if number in numbers or name == "nvidia" and shutil.which(NvidiaGpus.COMMAND[0])]
+
+
+def gpu_maker(key, makers):
+    """Whose cards a launcher uses, by the CUDA or ROCm in its script. Vulkan runs on both, so then the computer's
+    own card decides, as it does for a script that names nothing or several. "" if nothing tells."""
+    code = re.sub(r"(^|\s)#.*", "", script_text(key), flags=re.M)
+    named = [name for name, (_, words) in GPU_MAKERS.items() if re.search(words, code, re.I)]
+    if len(named) == 1:
+        return named[0]
+    return next((name for name in makers if name in named), (makers or named or [""])[0])
+
+
+def gpu_icons(key):
+    count, mode = gpu_layout(key)
+    layout = box(True, 1)
+    layout.set_valign(Gtk.Align.CENTER)
+    layout.set_size_request(110, -1)
+    cards = box(gap=4)
+    cards.set_halign(Gtk.Align.CENTER)
+    layout.append(cards)
+    description = f"{count} GPU" + ("s" if count != 1 else "")
+    if not count:
+        description = "GPU settings could not be inferred from the launcher"
+    if mode:
+        description += " · " + mode
+    layout.set_tooltip_text("Configured: " + description)
+    layout.update_property([Gtk.AccessibleProperty.LABEL], [description])
+    maker = gpu_maker(key, gpu_makers())
+    if count and not maker:
+        cards.append(label(f"{count} GPU" + ("s" if count != 1 else ""), "subtle"))
+        return layout
+    for index in range(count if count <= 4 else 1):
+        if index and mode in ("Tensor Parallel", "Layer Split"):
+            cards.append(label("||" if mode == "Tensor Parallel" else "+", "accent strong"))
+        card = Gtk.Image.new_from_file(str(APP_DIR / f"icons/{maker}-gpu.svg"))
+        card.set_pixel_size(34)
+        cards.append(card)
+    if count > 4:
+        cards.append(label(f"× {count}", "strong"))
+    return layout
+
+
+def describe(key):
+    count, mode = gpu_layout(key)
+    hardware = "1 GPU" if count == 1 else f"{count} GPUs · {mode}"
+    return "  ·  ".join((family(key), *profile(key), hardware if count else "GPU mode unknown"))
+
+
+def monitor_page(key, port):
+    """The web page the user named for watching this launcher's engine, or ""."""
+    return CATEGORIES.get(family(key), {}).get("monitor", "").replace(engine_page.PORT, str(port))
+
+
+def launcher_tooltip(key):
+    port = engine_process.launcher_port(key, MODELS)
+    return (f"Launcher: {key}\nEngine folder: {engine_folder(key) or 'Not detected'}\n"
+            f"Port: {port or 'known once it runs'}")
+
+
+def available(key):
+    return Path(key).is_file() and os.access(key, os.R_OK)
+
+
+CSS = b"""
+window, .panel {background:#080c0d; color:#edf0f1;}
+headerbar {background:#202122; color:#edf0f1; border-bottom:1px solid #292e30;}
+.side {background:#0d1112; padding:24px 14px; border-right:1px solid #262c2e;}
+.eyebrow, .metric {font-family:monospace;}
+.eyebrow {font-size:12px; font-weight:bold; letter-spacing:1px; color:#acb5b9; margin:0 8px 6px;}
+.heading {font-size:26px; font-weight:800; letter-spacing:-0.6px;}
+.strong {font-weight:bold; font-size:15px;}
+.subtle {color:#a3aeb3; font-size:13px;}
+.accent {color:#ff995e;}
+.panel button {background:#202628; box-shadow:none; text-shadow:none; border:1px solid #343b3d;
+  border-radius:5px; padding:6px 13px; color:#edf0f1; font-weight:bold;}
+.panel button:hover {background:#30383b;}
+.panel button:focus-visible {outline:2px solid #ff9758; outline-offset:1px;}
+.panel button:disabled {opacity:0.52;}
+.panel button.nav {background:transparent; color:#c2cbcf; border:none; padding:10px; font-size:15px;}
+.panel button.nav:hover {background:#181e20;}
+.panel button.chosen {background:#202527; color:white; box-shadow:inset 3px 0 #ff8643;}
+.panel button.go {background:#ff8a47; color:#17100b; border:none; min-width:68px;}
+.panel button.go:hover {background:#ffa66f;}
+.panel button.quiet {background:transparent; border:none; color:#aab2b5; padding:6px; font-size:13px;}
+.panel button.quiet:hover {background:#321c19; color:#ff9483;}
+.panel button.icon {padding:4px;}
+.panel button.icon:hover {background:#30383b;}
+.commit {font-family:monospace; font-size:10.5px; font-weight:normal; color:#7f8a8f;}
+.panel scale.slots {padding:4px 6px;}
+.panel scale.slots trough {background:#303738; border:none; min-height:5px; border-radius:3px;}
+.panel scale.slots highlight {background:#ff8745; border:none; margin:0; min-width:5px; min-height:5px; border-radius:3px;}
+.panel scale.slots slider {background:#edf0f1; border:none; box-shadow:none; min-width:13px; min-height:13px; margin:-4px; border-radius:7px;}
+.surface {background:#0d1213; border:1px solid #252c2e; border-radius:7px;}
+.live {background:#101415; border-left:3px solid #ff8745;}
+.panel separator {background:#262c2e; min-height:1px;}
+.panel progressbar trough {background:#303738; border:none; min-height:5px;}
+.panel progressbar progress {background:#ff8745; border:none; min-height:5px; min-width:5px;}
+.panel .memory {padding:12px 14px;}
+.panel .memory progressbar trough, .panel .memory progressbar progress {min-height:8px; border-radius:4px;}
+.panel .memory .metric {font-size:11px;}
+.panel .memory .percent {color:#ff995e; font-weight:bold;}
+"""
+
+
+def amd_gpus(drm=Path("/sys/class/drm")):
+    """[(name, reader)] of the cards the amdgpu driver tells about, without a small built-in one."""
+    found = []
+    for node in sorted(drm.glob("renderD*"), key=lambda p: int(p.name.removeprefix("renderD"))):
+        device = node / "device"
+        try:
+            total = int((device / "mem_info_vram_total").read_text())
+        except (OSError, ValueError):
+            continue
+        if total > 0:
+            found.append((total, device))
+    largest = max((total for total, _ in found), default=0)
+    return [(f"PCI {device.resolve().name}", lambda device=device: memory_usage(device))
+            for total, device in found if total >= largest / 4]
+
+
+class NvidiaGpus:
+    """nvidia-smi is slow, so a thread asks it and the meters show the last answer."""
+    COMMAND = ("nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader,nounits")
+
+    def __init__(self):
+        self.last = self.ask() if shutil.which(self.COMMAND[0]) else []
+        if self.last:
+            threading.Thread(target=self.watch, daemon=True).start()
+
+    def ask(self):
+        """[(name, (used, total) or None)] in bytes."""
+        try:
+            text = subprocess.run(self.COMMAND, capture_output=True, text=True, timeout=10, check=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        cards = []
+        for line in text.splitlines():
+            name, *memory = (part.strip() for part in line.rsplit(",", 2))
+            known = len(memory) == 2 and all(part.isdecimal() for part in memory) and int(memory[1])
+            cards.append((name, (int(memory[0]) * 2**20, int(memory[1]) * 2**20) if known else None))
+        return cards
+
+    def watch(self):
+        while True:
+            time.sleep(2)
+            self.last = self.ask() or [(name, None) for name, _ in self.last]
+
+    def readers(self):
+        return [(name, lambda i=i: self.last[i][1] if i < len(self.last) else None) for i, (name, _) in enumerate(self.last)]
+
+
+def memory_usage(device=None, meminfo=Path("/proc/meminfo")):
+    """Return used and total bytes, counting reclaimable RAM as available."""
+    try:
+        if device is None:
+            fields = dict(line.split(":", 1) for line in meminfo.read_text().splitlines())
+            total = int(fields["MemTotal"].split()[0]) * 1024
+            used = total - int(fields["MemAvailable"].split()[0]) * 1024
+        else:
+            total = int((device / "mem_info_vram_total").read_text())
+            used = int((device / "mem_info_vram_used").read_text())
+        if total > 0 and 0 <= used <= total:
+            return used, total
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+    return None
+
+
+def group_order(name):
+    return name == OTHER, name.lower()
+
+
+def emblem(name, size):
+    logo = LOGO_DIR / (CATEGORIES.get(name, {}).get("logo") or "missing")
+    if logo.is_file():
+        image = Gtk.Image.new_from_file(str(logo))
+    else:
+        image = Gtk.Image.new_from_icon_name("utilities-terminal-symbolic")
+    image.set_pixel_size(size)
+    return image
+
+
+def wordmark(height):
+    """The app's logo with its name in it."""
+    # A picture takes the size of its file, so the file is read at the size wanted.
+    image = Gtk.Picture.new_for_paintable(Gdk.Texture.new_for_pixbuf(
+        GdkPixbuf.Pixbuf.new_from_file_at_scale(str(APP_DIR / "icons/wordmark.svg"), -1, height, True)))
+    image.set_alternative_text(APP_NAME)
+    image.set_can_shrink(False)
+    row = box()  # a picture given more width would also ask for more height
+    row.set_margin_start(8)
+    row.set_margin_bottom(14)
+    row.append(image)
+    return row
+
+
+def style(widget, classes):
+    for name in classes.split():
+        widget.add_css_class(name)
+    return widget
+
+
+def box(vertical=False, gap=0, pad=0, classes=""):
+    widget = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL,
+                     spacing=gap)
+    widget.set_margin_top(pad)
+    widget.set_margin_bottom(pad)
+    widget.set_margin_start(pad)
+    widget.set_margin_end(pad)
+    return style(widget, classes)
+
+
+def label(text, classes="", expand=False):
+    return style(Gtk.Label(label=text, xalign=0, hexpand=expand), classes)
+
+
+def button(text, callback, classes=""):
+    widget = Gtk.Button(label=text, valign=Gtk.Align.CENTER)
+    widget.connect("clicked", lambda _: callback())
+    return style(widget, classes)
+
+
+def clear(widget):
+    while child := widget.get_first_child():
+        widget.remove(child)
+
+
+class EngineApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.busy = False
+        self.pending = ("", 0)  # launcher that was just started, until when it is waited for
+        self.running = {}  # launcher -> engine_process.Running
+        self.served = set()  # launchers seen with an open port since they were started
+        self.selected = None
+        self.state = None
+        self.slots = load_slots()
+        self.chats = {}  # launcher -> chats_text()
+        self.chats_labels = {}
+        self.versions = {}  # engine folder -> engine_versions()
+        self.updates = {}  # engine -> new commits
+        self.pages = set()  # (PID, address) of the web pages that answered
+
+    def do_activate(self):
+        if self.get_active_window():
+            self.get_active_window().present()
+            return
+        Gtk.Window.set_default_icon_name(APP_ID)
+        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider, 700)
+        self.window = Gtk.ApplicationWindow(application=self, title=APP_NAME,
+                                            default_width=1000, default_height=750)
+        self.window.connect("close-request", lambda *_: self.busy)
+        self.panel = box(classes="panel")
+        self.window.set_child(self.panel)
+        side = box(True, 8, classes="side")
+        side.set_size_request(236, -1)
+        side.set_hexpand(False)
+        self.panel.append(side)
+        side.append(wordmark(58))
+        side.append(label("LOCAL ENGINES", "eyebrow"))
+        self.nav = box(True, 4)
+        self.nav.set_vexpand(True)
+        side.append(self.nav)
+        side.append(button("Add engine…", self.edit_engine))
+        side.append(label("STORAGE", "eyebrow"))
+        self.storage = Gtk.ProgressBar()
+        side.append(self.storage)
+        self.space = label("", "subtle metric")
+        side.append(self.space)
+        main = box(True, 17, 24)
+        main.set_hexpand(True)
+        self.panel.append(main)
+        self.server = box(True, classes="surface")
+        main.append(self.server)
+        self.head = box(gap=8)
+        main.append(self.head)
+        self.news = box(True, 6)
+        main.append(self.news)
+        self.rows = box(True, classes="surface")
+        self.rows.set_valign(Gtk.Align.START)
+        self.scroll = Gtk.ScrolledWindow(vexpand=True, min_content_height=210)
+        self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroll.set_child(self.rows)
+        main.append(self.scroll)
+        self.status = label("", "subtle")
+        self.status.set_wrap(True)
+        self.status.set_max_width_chars(70)
+        main.append(self.status)
+        footer = box(gap=24, classes="memory surface")
+        footer.set_margin_top(14)
+        footer.set_margin_bottom(14)
+        footer.set_homogeneous(True)
+        main.append(footer)
+        self.meters = []
+        cards = [*amd_gpus(), *NvidiaGpus().readers()][:4]
+        for index, (card, read) in enumerate([("", memory_usage), *cards]):
+            name = f"GPU {index - 1} VRAM" if index else "SYSTEM RAM"
+            meter = box(True, 6)
+            heading = box(gap=8)
+            heading.append(label(name, "metric", True))
+            percent = label("", "metric percent")
+            heading.append(percent)
+            meter.append(heading)
+            bar = Gtk.ProgressBar()
+            bar.update_property([Gtk.AccessibleProperty.LABEL], [name])
+            meter.append(bar)
+            value = label("", "subtle metric")
+            meter.append(value)
+            if card:
+                meter.set_tooltip_text(card)
+            footer.append(meter)
+            self.meters.append((read, bar, percent, value))
+        self.refresh_memory()
+        GLib.timeout_add_seconds(1, self.refresh_memory)
+        try:
+            IMPORTS.update(load_imports())
+        except (OSError, ValueError) as exc:
+            self.ask("Cannot read imported launchers", str(exc), "Close", None)
+        try:
+            categories, assigned = load_categories()
+            CATEGORIES.update(categories)
+            ASSIGNED.update(assigned)
+        except (OSError, ValueError) as exc:
+            self.ask("Cannot read engine categories", str(exc), "Close", None)
+        self.refresh(force=True)
+        GLib.timeout_add_seconds(POLL_SECONDS, self.refresh)
+        threading.Thread(target=self.watch_updates, daemon=True).start()
+        threading.Thread(target=self.watch_chats, daemon=True).start()
+        threading.Thread(target=self.watch_pages, daemon=True).start()
+        self.window.present()
+
+    def watch_pages(self):
+        """Look for the web pages of running engines: often at first, then once a minute, and no more once one is there."""
+        asked = {}  # (PID, address) -> when first and when last
+        while True:
+            wanted = {}
+            for key, item in self.running.copy().items():
+                if item.port:
+                    wanted[item.pid, engine_page.main_page(item.port)] = True
+                    if address := monitor_page(key, item.port):
+                        wanted[item.pid, address] = False
+            asked = {page: times for page, times in asked.items() if page in wanted}
+            for page, website in wanted.items():
+                now = time.monotonic()
+                first, last = asked.get(page, (now, 0))
+                if page in self.pages or page in asked and now - last < (5 if now - first < 120 else 60):
+                    continue
+                asked[page] = first, now
+                if engine_page.answers(page[1], website):
+                    GLib.idle_add(self.show_page, page)
+            time.sleep(1)
+
+    def show_page(self, page):
+        self.pages.add(page)
+        if not self.busy:
+            self.refresh(force=True)
+        return False
+
+    def watch_chats(self):
+        """Ask a running Pyroclast every second how many chats it answers."""
+        while True:
+            for key, item in self.running.copy().items():
+                if item.port and is_pyroclast(key):
+                    GLib.idle_add(self.show_chats, key, chats_text(chat_slots(item.port)))
+            time.sleep(1)
+
+    def show_chats(self, key, text):
+        self.chats[key] = text
+        if key in self.chats_labels and self.chats_labels[key].get_text() != text:
+            self.chats_labels[key].set_text(text)
+        return False
+
+    def watch_updates(self):
+        """Ask the repositories once an hour; notice within seconds what was updated."""
+        asked = None
+        while True:
+            look = asked is None or time.monotonic() - asked >= UPDATE_SECONDS
+            if look:
+                asked = time.monotonic()
+            found = {}
+            for source in update_sources():
+                try:
+                    if look:
+                        try:
+                            engine_update.fetch(source)
+                        except (OSError, RuntimeError, subprocess.SubprocessError):
+                            pass  # offline: what the last look found still counts
+                    found[source.name] = engine_update.new_commits(source)
+                except (OSError, RuntimeError, TypeError, subprocess.SubprocessError):
+                    continue
+            groups = {name: [] for name in CATEGORIES.copy()}
+            for key in IMPORTS.copy():
+                groups.setdefault(family(key), []).append(key)
+            folders = {folder for name, keys in groups.items() for _, folder in category_folders(name, keys)}
+            GLib.idle_add(self.show_updates, found, engine_versions(folders))
+            time.sleep(5)
+
+    def show_updates(self, found, versions):
+        # The age of a commit changes all the time; only new commits are worth a redraw.
+        def key(updates):
+            return {name: [c.id for c in commits] for name, commits in updates.items()}
+        changed = (key(found) != key(self.updates)
+                   or {k: v[:3] for k, v in versions.items()} != {k: v[:3] for k, v in self.versions.items()})
+        self.updates, self.versions = found, versions
+        if changed and not self.busy:
+            self.render()
+        return False
+
+    def update_rows(self, category):
+        """A line when the engine of this page has new commits."""
+        source = next((s for s in update_sources() if s.name == category), None)
+        commits = self.updates.get(category)
+        if not (source and commits):
+            return
+        more = f"   +{len(commits)-1} more" if len(commits) > 1 else ""
+        line = label(f"New {category} commit  {commits[0].short}   {commits[0].title}{more}", "accent", True)
+        line.set_ellipsize(3)
+        item = Gtk.Button(child=line)
+        item.set_tooltip_text("Show the commit notes")
+        item.connect("clicked", lambda _: self.show_commits(source))
+        self.news.append(item)
+
+    def show_commits(self, source):
+        commits = self.updates.get(source.name)
+        if not commits:
+            return
+        dialog = Gtk.Dialog(transient_for=self.window, modal=True, title=f"New in {source.name}",
+                            default_width=680, default_height=560)
+        dialog.add_css_class("panel")
+        dialog.add_button("Close", Gtk.ResponseType.CANCEL)
+        # A clone tells which commit is installed, a download does not.
+        download = source.have != "HEAD"
+        if download:
+            dialog.add_button("Mark as installed", Gtk.ResponseType.OK).add_css_class("suggested-action")
+        review = dialog.add_button("Compare with AI…" if download else "Update…", Gtk.ResponseType.APPLY)
+        if not download:
+            review.add_css_class("suggested-action")
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        content = box(True, 12, 20)
+        dialog.get_content_area().append(content)
+
+        def wrapped(text, classes="", selectable=False):
+            item = label(text, classes)
+            item.set_wrap(True)
+            item.set_wrap_mode(2)
+            item.set_max_width_chars(70)
+            item.set_selectable(selectable)
+            return item
+
+        count = f"{engine_update.LIMIT} or more" if len(commits) >= engine_update.LIMIT else str(len(commits))
+        content.append(label(f"{count} new commit" + ("s" if len(commits) > 1 else ""), "strong"))
+        content.append(wrapped(
+            f"From {source.url}\n" + (f"Update {source.name} the way you installed it, then choose Mark as installed."
+                                      if download else f"Installed in {source.folder}"),
+            "subtle", True))
+        notes = box(True, 14, 4)
+        for index, commit in enumerate(commits):
+            if index:
+                notes.append(Gtk.Separator())
+            entry = box(True, 4)
+            entry.append(wrapped(commit.title, "strong", True))
+            entry.append(label(f"{commit.short}  ·  {commit.author}  ·  {commit.when}", "subtle metric"))
+            if commit.notes:
+                entry.append(wrapped(commit.notes, "", True))
+            notes.append(entry)
+        scroll = Gtk.ScrolledWindow(vexpand=True, min_content_height=260)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_child(notes)
+        content.append(scroll)
+
+        def response(_, result):
+            dialog.destroy()
+            if result == Gtk.ResponseType.APPLY:
+                self.review_update(source, commits)
+            if result != Gtk.ResponseType.OK:
+                return
+            try:
+                engine_update.mark_installed(source, commits[0].id)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                self.status.set_text(f"Could not save the installed commit: {exc}")
+                return
+            self.updates[source.name] = ()
+            self.render()
+            self.status.set_text(f"{source.name} is marked as installed at {commits[0].short}.")
+        dialog.connect("response", response)
+        dialog.present()
+
+    def review_update(self, source, commits):
+        """Let the running model compare an update with the local changes, then ask the user what to do."""
+        clone = source.have == "HEAD"
+        launchers = sorted(key for key in IMPORTS if family(key) == source.name)
+        folder = source.folder if clone else next((f for _, f in category_folders(source.name, launchers)), None)
+        build = CATEGORIES[source.name].get("build", "") or (engine_update.build_command(folder, launchers) if clone else "")
+        server = next(((key, item.port) for key, item in self.running.items() if item.port), None)
+        chat = engine_review.Chat(server[1]) if server else None
+
+        dialog = Gtk.Dialog(transient_for=self.window, modal=True, title=f"Update {source.name}", default_width=700)
+        dialog.add_css_class("panel")
+        copy = dialog.add_button("Copy instructions", Gtk.ResponseType.HELP)
+        copy.set_tooltip_text("For a coding assistant that can run commands: where everything is, and what it must not do")
+        cancel = dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        choices = []
+        if clone:
+            choices = [dialog.add_button("Pull only", Gtk.ResponseType.APPLY), dialog.add_button("Pull and rebuild", Gtk.ResponseType.OK)]
+            choices[1].add_css_class("suggested-action")
+            for choice in choices:
+                choice.set_sensitive(False)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        content = box(True, 10, 20)
+        dialog.get_content_area().append(content)
+
+        def wrapped(text, classes=""):
+            item = label(text, classes)
+            item.set_wrap(True)
+            item.set_wrap_mode(2)
+            item.set_max_width_chars(74)
+            return item
+        content.append(wrapped(f"{commits[0].short}  {commits[0].title}", "strong"))
+        facts = wrapped("Comparing with your local changes…", "subtle")
+        content.append(facts)
+        who = wrapped(f"{profile(server[0])[0]} on port {server[1]} is reading the update…" if server else
+                      "No engine is running, so no model can compare this for you. Start one and open this window again, "
+                      "or decide yourself.", "accent")
+        content.append(who)
+        advice = wrapped("")
+        advice.set_selectable(True)
+        advice.set_valign(Gtk.Align.START)
+        scroll = Gtk.ScrolledWindow(vexpand=True, min_content_height=230 if server else 0)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_child(advice)
+        content.append(scroll)
+        command = Gtk.Entry(text=build, placeholder_text="cmake --build build")
+        command.update_property([Gtk.AccessibleProperty.LABEL], ["Build command"])
+        error = wrapped("", "accent")
+        if clone:
+            content.append(label("Build command, run in the engine folder", "subtle"))
+            content.append(command)
+            content.append(wrapped("Pull only: new code, no compiling.   Pull and rebuild: new code, then this command in a terminal.\n"
+                                   f"Both stop {source.name} first if it runs, and keep your launchers and local changes.", "subtle"))
+        content.append(error)
+        closed = []
+
+        def show(item, text):
+            if not closed:
+                item.set_text(text)
+            return False
+
+        def answered(text):
+            """Show the whole answer without scrolling where possible: the advice itself is its last line."""
+            if not closed:
+                advice.set_text(text)
+                height = advice.measure(Gtk.Orientation.VERTICAL, scroll.get_width())[1]
+                scroll.set_min_content_height(max(230, min(height, 440)))
+            return False
+
+        def decide():
+            if not closed:
+                for choice in choices:
+                    choice.set_sensitive(True)
+            return False
+
+        def look():
+            try:
+                found = engine_review.compare(source, commits[0].id)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                GLib.idle_add(show, facts, f"Cannot compare: {exc}")
+                GLib.idle_add(show, who, "")
+                return  # without knowing the local changes nothing is updated
+            GLib.idle_add(show, facts, engine_review.summary(found))
+            if chat and not closed:
+                try:
+                    answer = chat.ask([engine_review.for_model(source, commits, found, launchers, MODELS, build, folder, limit)
+                                       for limit in engine_review.LIMITS], lambda text: GLib.idle_add(show, advice, text))
+                    GLib.idle_add(answered, answer)
+                    GLib.idle_add(show, who, f"Advice from {profile(server[0])[0]}. It can be wrong; the choice is yours.")
+                except Exception as exc:  # whatever a server answers, the user can still decide
+                    GLib.idle_add(show, who, f"No complete advice from the model: {exc}")
+            GLib.idle_add(decide)
+
+        def response(_, result):
+            if result == Gtk.ResponseType.HELP:
+                self.window.get_clipboard().set(engine_review.for_agent(
+                    source, commits, launchers, MODELS, command.get_text().strip(), folder))
+                error.set_text("Copied. Paste it into your coding assistant.")
+                return
+            wanted = command.get_text().strip()
+            if result == Gtk.ResponseType.OK and not wanted:
+                error.set_text("Enter the command that builds this engine.")
+                return
+            dialog.destroy()
+            if result in (Gtk.ResponseType.OK, Gtk.ResponseType.APPLY):
+                self.update_engine(source, commits[0], launchers, wanted if result == Gtk.ResponseType.OK else "")
+
+        def close(_):
+            closed.append(True)
+            if chat:  # hang up, so the model does not write on for nobody
+                chat.cancel()
+        dialog.connect("destroy", close)
+        dialog.connect("response", response)
+        dialog.set_focus(cancel)  # not the command: a stray key would replace it
+        dialog.present()
+        threading.Thread(target=look, daemon=True).start()
+
+    def update_engine(self, source, commit, launchers, build=""):
+        """Stop an engine and move it to commit; with a build command, compile it in a terminal."""
+        def job():
+            for key in launchers:
+                if left := engine_process.stop(key):
+                    raise RuntimeError(f"{profile(key)[0]} did not stop completely (PID {', '.join(map(str, left))}). Nothing was updated.")
+            if users := engine_process.using(source.folder):
+                raise RuntimeError(f"Still running from {source.folder}: {', '.join(users[:4])}. Stop it first. Nothing was updated.")
+            return engine_update.update(source, commit.id, launchers)
+
+        def done(result):
+            keep, ref = result
+            self.updates[source.name] = ()
+            self.render()
+            text = f"{source.name} is now at {commit.short}. Copies of its launchers: {keep}"
+            if build:
+                try:
+                    edit_categories(lambda categories, _: categories[source.name].update(build=build))
+                    subprocess.Popen(engine_process.in_terminal(
+                        shutil.which, f"Rebuild {source.name}", source.folder,
+                        ["bash", "-c", REBUILD, "rebuild", str(source.folder), build, ref]), start_new_session=True)
+                    text += "\nRebuilding in the terminal. Wait for it before you start the engine."
+                except (OSError, ValueError, KeyError) as exc:
+                    text += f"\nThe rebuild did not start: {exc}"
+            else:
+                text += "\nThe program itself is unchanged until you rebuild it."
+            self.status.set_text(text)
+        self.work(f"Updating {source.name}…", job, done)
+
+    def refresh_memory(self):
+        for read, bar, percent, value in self.meters:
+            usage = read()
+            if usage is None:
+                bar.set_fraction(0)
+                percent.set_text("—")
+                value.set_text("Unavailable")
+                continue
+            used, total = usage
+            bar.set_fraction(used / total)
+            percent.set_text("<1%" if 0 < used < total / 100 else f"{used / total:.0%}")
+            amount = f"{used / 2**20:.0f} MiB" if used < 2**30 else f"{used / 2**30:.1f}"
+            value.set_text(f"{amount} / {total / 2**30:.1f} GiB")
+        return True
+
+    def refresh(self, force=False):
+        disk = shutil.disk_usage(MODELS if MODELS.is_dir() else Path.home())
+        self.storage.set_fraction(disk.used / disk.total)
+        self.space.set_text(f"{disk.free / 2**30:,.0f} GiB free")
+        if self.busy:
+            return True
+        ports = {key: engine_process.launcher_port(key, MODELS) for key in IMPORTS}
+        running = {item.launcher: item for item in engine_process.running(IMPORTS, ports)}
+        if self.pending[0] and (self.pending[0] in running or time.monotonic() > self.pending[1]):
+            if self.pending[0] not in running:
+                self.status.set_text("It ended before it could be seen running. Check its terminal.")
+            self.pending = ("", 0)
+        serving = {key for key in running if running[key].port or key in self.served}
+        if serving - self.served and self.status.get_text() == LOADING:
+            self.status.set_text("")
+        self.served = serving
+        DESCRIBED.clear()
+        DESCRIBED.update((key, imported_model(key)) for key in IMPORTS)
+        layouts = tuple((key, gpu_layout(key), available(key), family(key), DESCRIBED[key]) for key in sorted(IMPORTS))
+        state = ([(key, item.pid, item.port) for key, item in running.items()], self.pending, layouts)
+        if not force and state == self.state:
+            return True
+        self.state, self.running = state, running
+        if self.selected is None and running:
+            self.selected = family(next(iter(running)))
+        clear(self.server)
+        self.chats_labels = {}
+        (self.server.add_css_class if running else self.server.remove_css_class)("live")
+        for key, item in running.items():
+            self.server.append(self.running_row(key, item))
+        if not running:
+            info = box(True, 4, 16)
+            info.append(label("Starting engine…" if self.pending[0] else "No engine running", "strong"))
+            info.append(label(profile(self.pending[0])[0] if self.pending[0] else "Start one from the list below.", "subtle"))
+            self.server.append(info)
+        self.render()
+        return True
+
+    def running_row(self, key, item):
+        """What a launcher runs, on which port, and its Stop button."""
+        row = box(gap=14, pad=16)
+        row.append(emblem(family(key), 39))
+        info = box(True, 4)
+        info.set_hexpand(True)
+        row.append(info)
+        title = label(describe(key), "strong")
+        title.set_ellipsize(3)
+        title.set_tooltip_text(describe(key) + "\n" + launcher_tooltip(key))
+        info.append(title)
+        active = box(gap=12)
+        active.append(label("● Serving" if item.port else "● No open port any more" if key in self.served else
+                            "● Loading, no open port yet", "accent metric"))
+        self.chats_labels[key] = label(self.chats.get(key, "") if item.port else "", "metric")
+        self.chats_labels[key].set_tooltip_text("Slots: how many chats this engine can answer at once, and how many it is answering now")
+        active.append(self.chats_labels[key])
+        active.append(label((f"localhost:{item.port}   ·   " if item.port else "") + f"PID {item.pid}", "subtle metric"))
+        info.append(active)
+        # Only what answered: many engines have no web page at all.
+        pages = {"Open": engine_page.main_page(item.port), "Monitor": monitor_page(key, item.port)} if item.port else {}
+        if pages.get("Monitor") == pages.get("Open"):
+            pages.pop("Open", None)
+        for name, url in pages.items():
+            if (item.pid, url) in self.pages:
+                page = button(name, lambda url=url: self.open_page(url), "quiet")
+                page.set_tooltip_text(f"Open {url} in the browser")
+                row.append(page)
+        row.append(button("Stop", lambda: self.change(None, (key,))))
+        return row
+
+    def open_page(self, url):
+        Gtk.UriLauncher.new(url).launch(self.window, None, None)
+
+    def render(self):
+        groups = {name: [] for name in CATEGORIES}
+        for key in IMPORTS:
+            groups.setdefault(family(key), []).append(key)
+        if self.selected not in groups:
+            self.selected = next(iter(sorted(groups, key=group_order)), None)
+        for area in self.nav, self.head, self.news, self.rows:
+            clear(area)
+        for name, keys in sorted(groups.items(), key=lambda group: group_order(group[0])):
+            item = button("", lambda n=name: self.select(n),
+                          "nav chosen" if name == self.selected else "nav")
+            line = box(gap=10)
+            line.append(emblem(name, 32))
+            title = label(name)
+            title.set_ellipsize(3)
+            names = box(True, 1)
+            names.set_hexpand(True)
+            names.append(title)
+            tips, engines = [], [(tag, self.versions[folder]) for tag, folder in category_folders(name, keys)
+                                 if folder in self.versions]
+            for tag, (short, edited, subject, age) in engines:
+                # The folder "Name-x" on the page Name is "x"; the full name is in the tooltip.
+                brief = re.sub(rf"(?i)^{re.escape(name)}[-_ ]", "", tag)
+                note = label(f"{brief} {short}{edited}" if len(engines) > 1 else short + edited, "commit")
+                note.set_ellipsize(2)
+                names.append(note)
+                tips.append(f"{tag}: {short}, {age}{', with local edits' if edited else ''}\n{subject}")
+            if tips:
+                item.set_tooltip_text("\n\n".join(tips))
+            line.append(names)
+            if any(key in self.running for key in keys):
+                line.append(label("●", "accent"))
+            if self.updates.get(name):
+                new = label("↑", "accent strong")
+                new.set_tooltip_text("New commits are available")
+                line.append(new)
+            line.append(label(str(len(keys)), "subtle metric"))
+            item.set_child(line)
+            self.nav.append(item)
+        if not groups:
+            self.head.append(label("No engines yet", "heading"))
+            start = box(True, 12, 14)
+            start.append(label("Add an engine first. It gets a page of its own, where you import its launchers:\n"
+                               "the Bash scripts that each start it with one model.", "subtle"))
+            first = button("Add engine…", self.edit_engine, "go")
+            first.set_halign(Gtk.Align.START)
+            start.append(first)
+            self.rows.append(start)
+            return
+        ids = tuple(groups[self.selected])
+        self.head.append(emblem(self.selected, 35))
+        self.head.append(label(self.selected, "heading", True))
+        self.update_rows(self.selected)
+        if self.selected in CATEGORIES:
+            self.head.append(button("Import launcher…", lambda n=self.selected: self.import_launcher(n)))
+            self.head.append(button("Edit engine…", lambda n=self.selected: self.edit_engine(n), "quiet"))
+        self.head.append(self.trash(ids, self.selected, self.selected))
+        if not ids:
+            empty = box(pad=14)
+            empty.append(label(f"No launchers yet. Choose Import launcher… to add a script that starts {self.selected}.", "subtle"))
+            self.rows.append(empty)
+        listed = sorted(ids, key=profile)
+        slots = any(takes_slots(k) or launcher_slots(k, MODELS) for k in listed)
+        columns = {}
+
+        def place(row, column, widget=None):
+            """Put widget in row, as wide as this column is in every other row; without one, keep its space."""
+            widget = widget or box()
+            if column not in columns:
+                columns[column] = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+            columns[column].add_widget(widget)
+            row.append(widget)
+
+        for index, key in enumerate(listed):
+            if index:
+                self.rows.append(Gtk.Separator())
+            row = box(gap=12, pad=14)
+            row.set_size_request(-1, 40)
+            self.rows.append(row)
+            name, detail = profile(key)
+            info = box(True, 3)
+            info.set_valign(Gtk.Align.CENTER)
+            title, subtitle, files = label(name, "strong", True), label(detail, "subtle"), loaded_files(key)
+            info.append(title)
+            second = box(gap=7)
+            second.append(subtitle)
+            if kind := freed_model(key, files.get("Model", ()), MODELS):
+                sign = Gtk.Picture.new_for_filename(str(APP_DIR / f"icons/{kind}.svg"))
+                sign.set_can_shrink(False)  # drawn for exactly its own size; scaling blurs it
+                sign.set_valign(Gtk.Align.CENTER)
+                sign.set_halign(Gtk.Align.START)
+                sign.set_tooltip_text(f"Labelled as {kind} by its name or description")
+                sign.update_property([Gtk.AccessibleProperty.LABEL], [f"Labelled as {kind}"])
+                second.append(sign)
+            info.append(second)
+            for field in (title, subtitle):
+                field.set_ellipsize(3 if DESCRIBED.get(key) else 2)
+                field.set_max_width_chars(44 if DESCRIBED.get(key) else 32)
+            row.set_tooltip_text(launcher_tooltip(key))
+            row.append(info)
+            if slots:
+                place(row, "slots", self.slots_slider(key) if takes_slots(key) else self.fixed_slots(key))
+            place(row, "cards", gpu_icons(key))
+            parts = {kind: sum(p.stat().st_size for p in group) for kind, group in files.items() if group}
+            size = sum(parts.values())
+            ready = available(key)
+            usage = label(f"{size / 2**30:.1f} GiB" if ready else "Missing files", "subtle metric")
+            usage.set_tooltip_text("\n".join(f"{kind}: {n / 2**30:.1f} GiB" for kind, n in parts.items())
+                                   + "".join(f"\nAlso used by {profile(other)[0]} ({Path(other).name})" for other in same_model(key)))
+            if not (ready and size):
+                usage.set_text("Bash" if ready else "Missing script")
+                usage.set_tooltip_text(row.get_tooltip_text())
+            usage.set_xalign(1)
+            if family(key) == OTHER:  # it has no engine yet
+                move = button("", lambda k=key: self.assign_engine(k), "quiet")
+                move.set_icon_name("document-edit-symbolic")
+                move.set_valign(Gtk.Align.CENTER)
+                move.set_tooltip_text("Choose the engine this launcher belongs to")
+                move.update_property([Gtk.AccessibleProperty.LABEL], ["Choose engine"])
+                script = box(gap=2)
+                script.set_hexpand(False)  # the label may fill this column, but not widen it
+                usage.set_hexpand(True)
+                script.append(move)
+                script.append(usage)
+                usage = script
+            place(row, "size", usage)
+            if key in self.running:
+                running = label("● Running" if self.running[key].port else "● Loading", "accent metric")
+                running.set_xalign(.5)
+                place(row, "action", running)
+            else:
+                go = button("Switch" if self.running else "Start", lambda k=key: self.change(k), "go")
+                go.set_sensitive(ready and not self.pending[0])
+                go.set_valign(Gtk.Align.CENTER)
+                place(row, "action", go)
+            place(row, "trash", self.trash((key,), "  ·  ".join((family(key), *profile(key)))))
+
+    def trash(self, keys, name, category=None):
+        """Takes an entry, or an engine with all its entries, off the list. Never deletes files."""
+        icon = button("", lambda: self.remove(keys, name, category), "quiet")
+        icon.set_icon_name("window-close-symbolic")  # no trash can: no file is deleted
+        icon.set_valign(Gtk.Align.CENTER)
+        running = any(key in self.running for key in keys)
+        icon.set_sensitive(not running and not self.pending[0])
+        what = "this engine" if category else "this launcher"
+        icon.set_tooltip_text(f"Stop the model before removing {what}" if running else
+                              f"Remove {what} from the app. Nothing is deleted from disk.")
+        icon.update_property([Gtk.AccessibleProperty.LABEL], [f"Remove {name} from the app"])
+        return icon
+
+    def remove(self, keys, name, category=None):
+        def confirm():
+            try:
+                remove_entries(keys, category)
+            except (OSError, ValueError) as exc:
+                self.refresh(force=True)
+                self.status.set_text(f"Could not remove {name}: {exc}")
+                return
+            self.refresh(force=True)
+            self.status.set_text(f"Removed {name} from {APP_NAME}. Its files are still on disk.")
+        self.ask(f"Remove {name} from {APP_NAME}?", removal_text(keys, category), "Remove", confirm, "destructive-action")
+
+    def fixed_slots(self, key):
+        """The slots a script sets itself, or None. The app never changes a script."""
+        if not (n := launcher_slots(key, MODELS)):
+            return None
+        note = label(slots_text(n), "commit")
+        note.set_xalign(.5)
+        note.set_valign(Gtk.Align.CENTER)
+        note.set_tooltip_text("Set in the script. To choose the slots here, write ${TOKENBURNER_SLOTS:-" + str(n) + "} there instead of the number.")
+        return note
+
+    def slots_slider(self, key):
+        """How many chats this model answers at the same time from its next start on."""
+        now = self.slots.get(key) or launcher_slots(key, MODELS) or 1  # until the user chooses, the script does
+        side = box(True, 0)
+        side.set_valign(Gtk.Align.CENTER)
+        slider = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 1, max(MOST_SLOTS, now), 1)
+        slider.set_draw_value(False)
+        slider.set_round_digits(0)
+        slider.set_value(now)
+        slider.set_size_request(124, -1)
+        slider.add_css_class("slots")
+        slider.update_property([Gtk.AccessibleProperty.LABEL], ["Slots"])
+        slider.set_tooltip_text("Slots: how many chats this model answers at the same time, for example subagents.\n"
+                                "With more slots each writes slower, and they share the context memory. An engine may allow fewer.")
+        # The wheel scrolls the list, also with the pointer on a slider.
+        for control in list(slider.observe_controllers()):
+            if isinstance(control, Gtk.EventControllerScroll):
+                slider.remove_controller(control)
+        side.append(slider)
+        note = label(slots_text(now), "commit")
+        note.set_xalign(.5)
+        side.append(note)
+
+        def moved(_):
+            n = round(slider.get_value())
+            if n != (self.slots.get(key) or now):
+                note.set_text(slots_text(n))
+                self.choose_slots(key, n)
+        slider.connect("value-changed", moved)
+        return side
+
+    def choose_slots(self, key, n):
+        self.slots[key] = n
+        try:
+            write_json(SLOTS_FILE, self.slots)
+        except OSError as exc:
+            self.status.set_text(f"Could not save the choice: {exc}")
+        else:
+            self.status.set_text(f"{profile(key)[0]} uses {slots_text(n)} from its next start on."
+                                 + (" Stop and start it to change it now." if key in self.running else ""))
+
+    def import_launcher(self, page):
+        chooser = Gtk.FileDialog(title=f"Import a launcher for {page}")
+        scripts = Gtk.FileFilter()
+        scripts.set_name("Bash launchers (*.sh)")
+        scripts.add_pattern("*.sh")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(scripts)
+        chooser.set_filters(filters)
+        chooser.set_default_filter(scripts)
+
+        def chosen(dialog, result):
+            try:
+                path = dialog.open_finish(result).get_path()
+            except GLib.Error as exc:
+                if not exc.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
+                    self.status.set_text(str(exc))
+                return
+            if not path or not path.endswith(".sh") or not Path(path).is_file() or not os.access(path, os.R_OK):
+                self.status.set_text("Choose a readable local .sh file.")
+                return
+            if known := already_imported(path):
+                self.selected = family(known)
+                self.refresh(force=True)
+                self.status.set_text("Already in the list: " + "  ·  ".join(profile(known)))
+                return
+            self.ask("Import launcher?", f"{path}\n\n{import_text(path, page)}\n\nStart runs this script with Bash in its own directory. "
+                     "Only import scripts you trust.",
+                     "Import", lambda: self.add_launcher(path, import_target(path, page)))
+        chooser.open(self.window, None, chosen)
+
+    def add_launcher(self, path, engine):
+        try:
+            save_imports(load_imports() | {path})
+            edit_categories(lambda _, assigned: assigned.update({path: engine}))
+        except (OSError, ValueError) as exc:
+            self.refresh(force=True)
+            self.status.set_text(f"Could not save launchers: {exc}")
+            return
+        self.selected = engine
+        self.refresh(force=True)
+        self.status.set_text(f"Imported into {engine}: {Path(path).name}")
+
+    def form(self, title, action):
+        """Dialog with an error line. Returns (dialog, content, error label)."""
+        dialog = Gtk.Dialog(transient_for=self.window, modal=True, title=title, default_width=480)
+        dialog.add_css_class("panel")
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button(action, Gtk.ResponseType.OK).add_css_class("suggested-action")
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        content = box(True, 12, 20)
+        dialog.get_content_area().append(content)
+        content.append(label(title, "strong"))
+        error = label("", "accent")
+        error.set_wrap(True)
+        error.set_max_width_chars(50)
+        return dialog, content, error
+
+    def assign_engine(self, key):
+        dialog, content, error = self.form("Choose engine", "Save")
+        script = label(key, "subtle")
+        script.set_wrap(True)
+        script.set_wrap_mode(2)
+        script.set_max_width_chars(50)
+        content.append(script)
+        names = [*engine_names(), OTHER]
+        options = [f"Detect automatically ({detected_family(key)})", *names]
+        picker = Gtk.DropDown.new_from_strings(options)
+        picker.update_property([Gtk.AccessibleProperty.LABEL], ["Engine"])
+        if key in ASSIGNED and ASSIGNED[key] in names:
+            picker.set_selected(names.index(ASSIGNED[key]) + 1)
+        content.append(picker)
+
+        def add():
+            dialog.destroy()
+            self.edit_engine(launcher=key)
+        new = button("Add new engine…", add)
+        new.set_halign(Gtk.Align.START)
+        content.append(new)
+        content.append(error)
+
+        def response(_, result):
+            if result != Gtk.ResponseType.OK:
+                dialog.destroy()
+                return
+            index = picker.get_selected()
+
+            def change(_, assigned):
+                assigned.pop(key, None)
+                if index:
+                    assigned[key] = names[index - 1]
+            try:
+                edit_categories(change)
+            except (OSError, ValueError) as exc:
+                error.set_text(str(exc))
+                return
+            dialog.destroy()
+            self.selected = family(key)
+            self.refresh(force=True)
+            self.status.set_text(f"{Path(key).name} is now in {self.selected}.")
+        dialog.connect("response", response)
+        dialog.present()
+
+    def edit_engine(self, old=None, launcher=None):
+        """Add an engine category, or edit one that was added before."""
+        dialog, content, error = self.form("Edit engine" if old else "Add engine", "Save" if old else "Add")
+        content.append(label("Name", "subtle"))
+        name = Gtk.Entry(text=old or "", placeholder_text="vLLM", activates_default=True)
+        name.update_property([Gtk.AccessibleProperty.LABEL], ["Name"])
+        content.append(name)
+        content.append(label("Engine folder", "subtle"))
+        words = Gtk.Entry(text=", ".join(CATEGORIES[old]["match"]) if old else "",
+                          placeholder_text="Choose the folder the engine is in", activates_default=True, hexpand=True)
+        words.update_property([Gtk.AccessibleProperty.LABEL], ["Engine folder"])
+        words.set_tooltip_text("Launchers that start something in this folder are put under this engine.\n"
+                               "Program names work too, separated by commas. Empty: the engine's name is looked for.")
+
+        def choose_folder():
+            chooser = Gtk.FileDialog(title="Choose the engine's folder", accept_label="Select")
+            now = next((w.strip() for w in words.get_text().split(",") if w.strip().startswith("/")), "")
+            chooser.set_initial_folder(Gio.File.new_for_path(now if os.path.isdir(now) else str(Path.home())))
+
+            def chosen(_, result):
+                try:
+                    path = chooser.select_folder_finish(result).get_path()
+                except GLib.Error as exc:
+                    if not exc.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
+                        error.set_text(f"Cannot use this folder: {exc.message}")
+                    return
+                if not path or "," in path:
+                    error.set_text("Choose a local folder without a comma in its path.")
+                    return
+                # The new folder takes the place of the old one; program names stay.
+                rest = [w.strip() for w in words.get_text().split(",") if w.strip() and not w.strip().startswith(("/", "~"))]
+                words.set_text(", ".join([path, *rest]))
+                words.set_position(-1)
+                error.set_text("")
+                if not name.get_text().strip():
+                    name.set_text(Path(path).name)
+                if not repo.get_text().strip():
+                    repo.set_text(engine_update.origin(path))
+            chooser.select_folder(dialog, None, chosen)
+        place = box(gap=8)
+        place.append(words)
+        place.append(button("Choose folder…", choose_folder))
+        content.append(place)
+        content.append(label("GitHub repository (optional)", "subtle"))
+        repo = Gtk.Entry(text=CATEGORIES[old].get("repo", "") if old else "",
+                         placeholder_text="https://github.com/owner/engine", activates_default=True)
+        repo.update_property([Gtk.AccessibleProperty.LABEL], ["GitHub repository"])
+        repo.set_tooltip_text("Where the engine came from. The app looks there for new commits once an hour.\n"
+                              "Add /tree/ and a name for another branch. Empty: no update notices.")
+        content.append(repo)
+        content.append(label("Monitor page (optional)", "subtle"))
+        monitor = Gtk.Entry(text=CATEGORIES[old].get("monitor", "") if old else "",
+                            placeholder_text="http://localhost:{port}/metrics", activates_default=True)
+        monitor.update_property([Gtk.AccessibleProperty.LABEL], ["Monitor page"])
+        monitor.set_tooltip_text("A web page to watch this engine, if it is not the engine's main page. {port} stands for the port\n"
+                                 "the engine runs on. The Monitor button appears when the page answers.")
+        content.append(monitor)
+        content.append(label("Logo", "subtle"))
+        line = box(gap=10)
+        content.append(line)
+        icons = box(gap=4)
+        for picture in sorted(ENGINE_ICONS.glob("*.svg")):
+            image = Gtk.Image.new_from_file(str(picture))
+            image.set_pixel_size(34)
+            item = Gtk.Button(child=image)
+            for kind in ("quiet", "icon"):
+                item.add_css_class(kind)
+            item.set_tooltip_text(picture.stem.capitalize())
+            item.update_property([Gtk.AccessibleProperty.LABEL], [f"Use the {picture.stem} icon"])
+            item.connect("clicked", lambda _, path=str(picture): pick(path))
+            icons.append(item)
+        content.append(label("Or use one of these", "subtle"))
+        content.append(icons)
+        content.append(error)
+        logo = {"source": None}  # None: unchanged, "": no logo
+
+        def show():
+            clear(line)
+            if logo["source"]:
+                image = Gtk.Image.new_from_file(logo["source"])
+                image.set_pixel_size(48)
+            else:
+                image = emblem(old if old and logo["source"] is None else OTHER, 48)
+            line.append(image)
+            line.append(button("Choose picture…", choose))
+            if logo["source"] or (old and logo["source"] is None and CATEGORIES[old]["logo"]):
+                line.append(button("Clear", lambda: pick("")))
+
+        def pick(source):
+            logo["source"] = source
+            error.set_text("")
+            show()
+
+        def choose():
+            chooser = Gtk.FileDialog(title="Choose a logo")
+            pictures = Gtk.FileFilter()
+            pictures.set_name("Pictures")
+            pictures.add_pixbuf_formats()
+            filters = Gio.ListStore.new(Gtk.FileFilter)
+            filters.append(pictures)
+            chooser.set_filters(filters)
+
+            def chosen(_, result):
+                try:
+                    path = chooser.open_finish(result).get_path()
+                    GdkPixbuf.Pixbuf.new_from_file_at_scale(path or "", 48, 48, True)
+                except GLib.Error as exc:
+                    if not exc.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
+                        error.set_text(f"Cannot use this picture: {exc.message}")
+                    return
+                pick(path)
+            chooser.open(dialog, None, chosen)
+        show()
+
+        def response(_, result):
+            if result != Gtk.ResponseType.OK:
+                dialog.destroy()
+                return
+            address = repo.get_text().strip()
+            match = [os.path.abspath(os.path.expanduser(w.strip())) for w in words.get_text().split(",")
+                     if w.strip().startswith(("/", "~"))]
+            try:
+                source = watched_source(name.get_text(), match, address)
+            except ValueError as exc:
+                error.set_text(str(exc))
+                return
+
+            def save(problem=""):
+                if closed:
+                    return False
+                dialog.set_sensitive(True)
+                try:
+                    if problem:
+                        raise ValueError(problem)
+                    saved = save_engine(old, name.get_text(), words.get_text(), logo["source"], launcher, address, monitor.get_text())
+                except (OSError, ValueError, GLib.Error) as exc:
+                    error.set_text(str(exc))
+                    return False
+                dialog.destroy()
+                self.selected = saved
+                self.refresh(force=True)
+                self.status.set_text(f"Saved engine: {saved}")
+                return False
+
+            def look():
+                try:
+                    engine_update.fetch(source)
+                    problem = ""
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    problem = f"Cannot read {address}. Check the address and the connection, or leave it empty.\n{exc}"
+                GLib.idle_add(save, problem)
+            before = CATEGORIES[old] if old else {}
+            if source and (address, match) != (before.get("repo", ""), [w for w in before.get("match", ()) if w.startswith("/")]):
+                error.set_text("Looking at the repository…")
+                dialog.set_sensitive(False)
+                threading.Thread(target=look, daemon=True).start()
+            else:
+                save()
+        closed = []
+        dialog.connect("destroy", closed.append)
+        dialog.connect("response", response)
+        dialog.present()
+
+    def select(self, name):
+        self.selected = name
+        self.render()
+        self.scroll.get_vadjustment().set_value(0)
+
+    def ask(self, title, details, action, confirm, kind="suggested-action"):
+        dialog = Gtk.Dialog(transient_for=self.window, modal=True, title=title, default_width=600)
+        if confirm is not None:
+            dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        accept = dialog.add_button(action, Gtk.ResponseType.OK)
+        accept.add_css_class(kind)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        content = box(True, 14, 20)
+        dialog.get_content_area().append(content)
+        heading = label(title, "strong")
+        heading.set_wrap(True)
+        content.append(heading)
+        text = label(details)
+        text.set_wrap(True)
+        text.set_wrap_mode(2)
+        text.set_selectable(True)
+        text.set_valign(Gtk.Align.START)
+        scroll = Gtk.ScrolledWindow(min_content_height=100, max_content_height=480, propagate_natural_height=True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_child(text)
+        content.append(scroll)
+
+        def response(_, result):
+            dialog.destroy()
+            if result == Gtk.ResponseType.OK and confirm:
+                confirm()
+        dialog.connect("response", response)
+        dialog.present()
+
+    def work(self, message, job, done):
+        self.busy = True
+        self.panel.set_sensitive(False)
+        self.status.set_text(message)
+
+        def finish(result, error):
+            self.busy = False
+            self.panel.set_sensitive(True)
+            self.refresh(force=True)
+            self.status.set_text(error or "")
+            if not error:
+                done(result)
+
+        def run():
+            try:
+                result = job()
+            except Exception as exc:
+                GLib.idle_add(finish, None, str(exc))
+            else:
+                GLib.idle_add(finish, result, None)
+        threading.Thread(target=run, daemon=True).start()
+
+    def change(self, target, stopping=()):
+        """Stop the launchers in stopping, or for a target everything that runs, then start target."""
+        stopping = stopping or tuple(self.running)
+        if not stopping:
+            self.launch(target)
+            return
+        known = {key: self.running[key] for key in stopping if key in self.running}
+
+        def stop():
+            if target and not available(target):
+                raise RuntimeError("The launcher is missing.")
+            for key in known:
+                if left := engine_process.stop(key):
+                    raise RuntimeError(f"{profile(key)[0]} did not stop completely (PID {', '.join(map(str, left))}). Check its terminal.")
+
+        what = "\n".join(f"{describe(key)}  (" + (f"port {item.port}, " if item.port else "") + f"PID {item.pid})"
+                         for key, item in known.items())
+        self.ask(f"Switch to {describe(target)}?" if target else "Stop engine?",
+                 f"This stops:\n{what}\n\nRequests it is answering now are interrupted.", "Switch" if target else "Stop",
+                 lambda: self.work("Stopping engine…", stop,
+                                   lambda _: self.launch(target) if target else self.status.set_text("Engine stopped.")))
+
+    def launch(self, key):
+        if self.pending[0] or not available(key):
+            self.status.set_text("Cannot start: the launcher is missing or another one is starting.")
+            return
+        port = engine_process.launcher_port(key, MODELS)
+        if port and (user := engine_process.port_user(port)):
+            self.status.set_text(f"Cannot start: port {port} is in use by {user}.")
+            return
+        slots = [f"{name}={self.slots[key]}" for name in SLOT_SETTINGS] if key in self.slots and takes_slots(key) else []
+        try:
+            subprocess.Popen(engine_process.in_terminal(
+                shutil.which, describe(key), Path(key).parent,
+                ["env", f"{engine_process.MARK}={key}", *slots, "bash", key]), cwd=Path(key).parent, start_new_session=True)
+        except OSError as exc:
+            self.status.set_text(str(exc))
+            return
+        self.served.discard(key)
+        self.pending = (key, time.monotonic() + 20)
+        self.refresh(force=True)
+        self.status.set_text(LOADING)
+
+
+if __name__ == "__main__":
+    raise SystemExit(EngineApp().run())

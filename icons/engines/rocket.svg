@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Rocket</title>
+  <rect x="3" y="3" width="58" height="58" rx="15" fill="#382036"/>
+  <path d="M32 10c8 6 10 14 10 21v9H22v-9c0-7 2-15 10-21z" fill="#e58ad4"/><path d="M20 31l-6 9v6l8-4M44 31l6 9v6l-8-4M32 46v7" fill="none" stroke="#e58ad4" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="32" cy="27" r="4.500" fill="#382036"/>
+</svg>

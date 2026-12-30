@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 26" width="40" height="26">
+  <title>NVIDIA GPU</title>
+  <path d="M1 2h4v22" fill="none" stroke="#c4cdd0" stroke-width="2" stroke-linecap="round"/>
+  <path d="M10 20v4h10v-4m2 0v4h7v-4" fill="#dfac69"/>
+  <rect x="5" y="4" width="34" height="17" rx="3" fill="#18230f" stroke="#86c81c" stroke-width="1.6"/>
+  <circle cx="15" cy="12.5" r="6.1" fill="#101415" stroke="#9bd13f"/>
+  <g transform="translate(15 12.5)" fill="#dce2e3">
+    <path d="M0 0Q-4-1-2-4.5Q1-5 0 0M0 0Q1-4 4.5-2Q5 1 0 0M0 0Q4 1 2 4.5Q-1 5 0 0M0 0Q-1 4-4.5 2Q-5-1 0 0"/>
+    <circle r="1.5"/>
+  </g>
+  <path d="M23.800 12.500Q30 5.500 37 12.500Q30 19.500 23.800 12.500Z" fill="none" stroke="#8fd41f" stroke-width="1.700" stroke-linejoin="round"/>
+  <circle cx="30.400" cy="12.500" r="2.500" fill="#8fd41f"/>
+</svg>

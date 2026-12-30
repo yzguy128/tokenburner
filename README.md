@@ -1,0 +1,144 @@
+<p align="center"><img src="icons/banner.svg" alt="Tokenburner" width="720"></p>
+
+<p align="center"><b>Keep track of the LLM engines and models you run on your own computer.</b><br>
+Start, stop and switch llama.cpp, vLLM, or anything else you start with a Bash script.<br>
+For Linux, with AMD and NVIDIA cards.</p>
+
+<p align="center"><img src="docs/main.png" alt="The main window: engines on the left, their models on the right, memory at the bottom" width="860"></p>
+
+## Why we made it
+
+Running models at home soon means several engines, a folder full of launch scripts, and one set of graphics cards
+they all have to share. It gets hard to remember which script starts what, which engine is running, which port it uses,
+and what is still holding the graphics memory.
+
+Tokenburner puts all of that in one window. You keep your own engines and scripts; the app keeps track of them.
+
+## Features
+
+- **One list for all your models.** The app reads the model, quant, drafter, GPU layout and port from each
+  launcher script, without running it.
+- **Sorted for you.** Import a launcher on an engine's page. If the script starts another engine in your list, the app
+  tells you and puts it there instead.
+- **Start, stop and switch.** Switch stops the running engine, waits until it is gone, and starts the next one.
+- **Any port.** The app follows the engines it started on whatever port they use, and finds them again
+  after you close and reopen it.
+- **Web pages when there are any.** Open appears once the engine's port serves a web page. Name a monitor page for an engine,
+  such as `/metrics` or a Grafana address, and a Monitor button appears when that page answers.
+- **Slots.** Set 1 to 16 chats at once with a slider next to a model, for every launcher that uses `TOKENBURNER_SLOTS`.
+  For the others, the app shows the number it finds in the script.
+- **GPU layout at a glance.** Red cards for AMD, green for NVIDIA; `||` means tensor parallel and `+` means layer split.
+- **Labels.** A broken chain marks models labelled as uncensored, a magnifying glass with a cut chain those labelled as abliterated.
+- **Live memory.** System RAM, and the memory of up to four graphics cards.
+- **Update notices.** Give an engine its GitHub address and the app lists new commits.
+- **Updates with advice from your own model.** The model you are running compares the new commits with your local changes
+  and launchers. Then you choose: pull only, pull and rebuild, or leave it. Nothing is sent to an online AI.
+
+| Import a launcher | Add or edit an engine |
+|---|---|
+| ![The import window shows the engine, model and port, and that another launcher uses the same model](docs/import.png) | ![The engine window with name, folder, GitHub address and logo](docs/engine.png) |
+
+<p align="center"><img src="docs/switch.png" alt="The question shown before switching to another model" width="560"></p>
+
+<p align="center"><img src="docs/update.png" alt="The update window with the model's advice and the choices Pull only, and Pull and rebuild" width="640"></p>
+
+## Safeguards
+
+- **Your models are never deleted.** Removing a launcher or engine only takes it off the list. The app first
+  shows what goes, which settings are forgotten, and what stays. Scripts, engines and
+  model files stay on disk.
+- **Shared models are pointed out.** The import window names the other launchers that load the same model file. Later,
+  hover over a model's size to see them.
+- **No duplicates.** A launcher that is already in the list is not added again, even through a link. A copy with
+  the same content is pointed out, and a folder can belong to only one engine.
+- **A running launcher cannot be removed** from the list.
+- **Port check.** Start is refused when the script's port is taken, and the app names the program that has it.
+- **Stop only ends its own.** Only processes that belong to the chosen launcher are ended.
+- **Updates keep what is yours.** Launchers are copied first, and local changes and commits are kept. If they conflict
+  with the update, everything is put back as it was. The model only gives advice; it cannot run anything.
+- **You see it before you import it.** The app shows the engine, model and port it found and never runs a script to find out.
+
+## Requirements
+
+- Linux with a desktop
+- An AMD or NVIDIA graphics card. Intel cards are not supported.
+- Python 3.10 or newer, GTK 4.10 or newer, and PyGObject
+- `git` for update notices, and `ss` (iproute2) or `lsof` to see ports
+- A terminal program: Ptyxis, GNOME Terminal, Konsole, Xfce Terminal, kitty, Alacritty, foot or xterm
+
+| System | Packages |
+|---|---|
+| Ubuntu 24.04+, Debian 13+ | `sudo apt install python3-gi gir1.2-gtk-4.0 git iproute2` |
+| Fedora | `sudo dnf install python3-gobject gtk4 git iproute` |
+| Arch | `sudo pacman -S python-gobject gtk4 git iproute2` |
+
+## Run
+
+```bash
+git clone https://github.com/yzguy128/tokenburner ~/Tokenburner
+cd ~/Tokenburner
+python3 tokenburner.py   # try it
+./install.sh             # add it to the app menu
+./install.sh --desktop   # the same, and an icon on the desktop
+./install.sh --remove    # undo both
+```
+
+Or let your AI assistant do it: point it at this folder and ask it to follow [AGENTS.md](AGENTS.md).
+
+## First steps
+
+1. Write a launcher, a Bash script that starts one engine with one model:
+
+   ```bash
+   #!/usr/bin/env bash
+   exec ~/llama.cpp/build/bin/llama-server \
+     -m ~/models/Qwen4-35B-A3B-UD-Q4_K_XL.gguf --port 8080
+   ```
+
+2. Choose **Add engine…**, give the engine a name and its folder, and if you like its GitHub address and a logo.
+   No logo at hand? Pick one of the eight icons that come with the app.
+3. On the engine's page, choose **Import launcher…** and pick the script.
+
+**Only import scripts you trust.** Start runs them with your user's rights.
+
+### Let the app set the slots
+
+Use `TOKENBURNER_SLOTS` in a launcher, and a slider for 1 to 16 slots appears next to the model. The choice counts from the
+next start on. Until you choose, and without the app, the number after `:-` is used.
+
+```bash
+llama-server -m model.gguf --port 8080 --parallel "${TOKENBURNER_SLOTS:-1}"      # llama.cpp
+vllm serve org/model --port 8000 --max-num-seqs "${TOKENBURNER_SLOTS:-1}"        # vLLM
+```
+
+More slots need more graphics memory or leave less context for each chat, depending on the engine.
+
+## Good to know
+
+- The app can update engines that are git clones. For any other install it only lists the commits, counting from the day
+  you add the address.
+- **Pull and rebuild** runs the build command shown in the window. The app suggests one for CMake and Cargo builds; for others
+  you enter it once. If a rebuild fails, the new code stays; the state before is kept in git under `refs/tokenburner/backup/`.
+- For the advice, the running engine needs an OpenAI-compatible chat (`/v1/chat/completions`) without an API key.
+  Use **Copy instructions** to hand the job to a coding assistant instead.
+- Copies of launchers from before an update are in `~/.local/share/tokenburner/backups`.
+- Docker: use `docker run` without `-d`. A detached container belongs to the Docker service, so the app cannot follow or stop it.
+- Engines started with `sudo` belong to another user and are not followed.
+- Settings are in `~/.config/tokenburner`. Set `TOKENBURNER_MODELS` if your models are not in `~/models`.
+- [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast) gets an extra: the number of busy slots.
+
+## What has been tested
+
+Developed and tried on Ubuntu 24.04 with two AMD RX 7900 XTX cards. NVIDIA memory reading is only tested with sample `nvidia-smi` output,
+and other systems and terminals have not been tried yet. Reports are welcome in the issues.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+## License
+
+[MIT](LICENSE). This project is not affiliated with or endorsed by AMD, NVIDIA or the engines it starts. Their names and marks
+belong to their owners and are only used to say what runs on what.

@@ -1,0 +1,222 @@
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import tokenburner as app  # noqa: E402
+from engine_process import MARK, Running  # noqa: E402
+
+PICTURE = '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><path d="M0 0h9v9z"/></svg>'
+
+
+class AppTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        config = self.root / "config"
+        changes = patch.multiple(app, IMPORTS=set(), CATEGORIES={}, ASSIGNED={}, DESCRIBED={}, MODELS=self.root / "models",
+                                 IMPORT_FILE=config / "launchers.json", CATEGORY_FILE=config / "engines.json",
+                                 SLOTS_FILE=config / "slots.json", LOGO_DIR=config / "logos")
+        changes.start()
+        self.addCleanup(changes.stop)
+
+    def launcher(self, text, name="go.sh"):
+        path = self.root / name
+        path.write_text(text + "\n")
+        app.save_imports({*app.IMPORTS, str(path)})
+        return str(path)
+
+    def test_launcher_is_read_but_never_run(self):
+        key = self.launcher(f'touch "{self.root}/ran"\nserver -m /x/Foo-7B-Q8_0.gguf --gpu 0')
+        self.assertEqual(app.load_imports(), {key})
+        self.assertEqual((app.family(key), app.gpu_layout(key)), ("Other", (1, "")))
+        self.assertEqual(app.profile(key), ("Foo 7B", "Q8_0"))
+        Path(key).write_text("server -sm layer -ts 1,1\n")
+        self.assertEqual((app.profile(key), app.gpu_layout(key)), (("go", str(self.root)), (2, "Layer Split")))
+        self.assertFalse((self.root / "ran").exists())
+
+    def test_engine_lifecycle(self):
+        key = self.launcher("vllm serve x")
+        picture = self.root / "logo.svg"
+        picture.write_text(PICTURE)
+        app.save_engine(None, "vLLM", "", str(picture))
+        self.assertEqual(app.family(key), "vLLM")
+        for name in ("", "other", "VLLM"):
+            with self.assertRaises(ValueError):
+                app.save_engine(None, name, "", None)
+        with self.assertRaisesRegex(ValueError, "GitHub"):
+            app.save_engine("vLLM", "vLLM", "", None, repo="example.com/x")
+        self.assertEqual(app.update_sources(), ())
+        app.edit_categories(lambda _, assigned: assigned.update({key: "vLLM"}))
+        app.save_engine("vLLM", "vLLM 2", "vllm", None, repo="https://github.com/vllm-project/vllm")
+        self.assertEqual((app.family(key), [s.name for s in app.update_sources()]), ("vLLM 2", ["vLLM 2"]))
+        self.assertEqual(app.load_categories(), (app.CATEGORIES, app.ASSIGNED))
+        self.assertEqual(len(list(app.LOGO_DIR.iterdir())), 1)
+        app.remove_entries((key,), "vLLM 2")
+        self.assertEqual((app.IMPORTS, app.CATEGORIES, app.ASSIGNED), (set(), {}, {}))
+        self.assertTrue(Path(key).exists() and picture.exists())
+
+    def test_folder_decides_the_engine(self):
+        folder = self.root / "engines/fast"
+        (folder / "build").mkdir(parents=True)
+        key = self.launcher(f'REPO="{folder}"\n"$REPO/build/server"')
+        app.save_engine(None, "Mine", str(folder), None)
+        self.assertEqual((app.family(key), app.engine_folder(key)), ("Mine", folder))
+        with self.assertRaisesRegex(ValueError, "more than one engine"):
+            app.save_engine(None, "All", str(Path.home()), None)
+
+    def test_import_tells_what_is_already_there(self):
+        folder = self.root / "engines/fast"
+        folder.mkdir(parents=True)
+        app.save_engine(None, "Fast", str(folder), None)
+        for name in ("Foo-7B-Q8_0.gguf", "Bar-9B-Q8_0.gguf"):
+            (self.root / name).write_text("")
+        text = f'{folder}/server -m "{self.root}/%s" --port %d\n'
+        first = self.launcher(text % ("Foo-7B-Q8_0.gguf", 8001), "first.sh")
+        new, link = self.root / "new.sh", self.root / "link.sh"
+        new.write_text(text % ("Foo-7B-Q8_0.gguf", 8002))
+        link.symlink_to(first)
+        self.assertEqual((app.already_imported(str(link)), app.already_imported(str(new))), (first, None))
+        told = app.import_text(str(new), "Fast")
+        for part in ("Engine: Fast", "Model: Foo 7B", "Port: 8002", "same model is already used by: Foo 7B (first.sh)"):
+            self.assertIn(part, told)
+        new.write_text(Path(first).read_text())
+        self.assertIn("same content: Foo 7B (first.sh)", app.import_text(str(new), "Fast"))
+        new.write_text(text % ("Bar-9B-Q8_0.gguf", 8001))
+        self.assertNotIn("already", app.import_text(str(new), "Fast"))
+        app.save_engine(None, "Slow", "", None)
+        self.assertIn("starts Fast, not Slow, so it is added to Fast", app.import_text(str(new), "Slow"))
+        self.assertEqual(app.import_target(str(new), "Slow"), "Fast")
+        new.write_text("something --port 1\n")
+        self.assertIn("so it is added to Slow", app.import_text(str(new), "Slow"))
+        self.assertEqual(app.import_target(str(new), "Slow"), "Slow")
+        with self.assertRaisesRegex(ValueError, "belongs to the engine Fast"):
+            app.save_engine(None, "Copy", str(folder), None)
+        app.save_engine("Fast", "Faster", str(folder), None)
+
+    def test_launch_marks_the_engine_and_respects_a_used_port(self):
+        key = self.launcher("server --port 8123", "my engine.sh")
+        panel = SimpleNamespace(pending=("", 0), slots={}, served=set(), refresh=Mock(), status=Mock())
+        with patch.object(app.shutil, "which", lambda name: name == "xterm"), patch.object(app.subprocess, "Popen") as start:
+            with patch.object(app.engine_process, "port_user", lambda port: "nginx (PID 5)"):
+                app.EngineApp.launch(panel, key)
+            start.assert_not_called()
+            panel.status.set_text.assert_called_with("Cannot start: port 8123 is in use by nginx (PID 5).")
+            with patch.object(app.engine_process, "port_user", lambda port: ""):
+                app.EngineApp.launch(panel, key)
+        self.assertEqual(start.call_args.args[0][-4:], ["env", f"{MARK}={key}", "bash", key])
+        self.assertEqual(panel.pending[0], key)
+
+    def test_stop_ends_only_the_chosen_engine_and_switch_all(self):
+        one, two = self.launcher("a", "a.sh"), self.launcher("b", "b.sh")
+        panel = SimpleNamespace(running={k: Running(k, 9, 8000, (9,)) for k in (one, two)}, launch=Mock(), status=Mock(),
+                                ask=lambda *args: args[-1](), work=lambda _, job, done: done(job()))
+        with patch.object(app.engine_process, "stop", return_value=[]) as stop:
+            app.EngineApp.change(panel, None, (one,))
+            self.assertEqual([c.args for c in stop.call_args_list], [(one,)])
+            panel.launch.assert_not_called()
+            app.EngineApp.change(panel, two)
+            self.assertEqual([c.args for c in stop.call_args_list], [(one,), (one,), (two,)])
+            panel.launch.assert_called_once_with(two)
+        with patch.object(app.engine_process, "stop", return_value=[77]), self.assertRaisesRegex(RuntimeError, "77"):
+            app.EngineApp.change(panel, two)
+        panel.launch.assert_called_once()
+
+    def test_card_picture_follows_the_hardware(self):
+        plain = self.launcher("server --gpu 0", "a.sh")
+        for number, (vendors, smi, makers, picture) in enumerate((
+                (["0x1002", "0x1002"], None, ["amd"], "amd"),
+                (["0x1002", "0x10de"], None, ["nvidia", "amd"], "nvidia"),
+                (["0x8086", "0x1002"], None, ["amd"], "amd"),
+                (["0x8086"], None, [], ""),
+                ([], "/bin/nvidia-smi", ["nvidia"], "nvidia"),
+                ([], None, [], ""))):
+            drm = self.root / f"drm{number}"
+            for index, vendor in enumerate(vendors):
+                (drm / f"renderD{128 + index}/device").mkdir(parents=True)
+                (drm / f"renderD{128 + index}/device/vendor").write_text(vendor + "\n")
+            with patch.object(app.shutil, "which", lambda _: smi):
+                self.assertEqual(app.gpu_makers(drm), makers)
+            self.assertEqual(app.gpu_maker(plain, makers), picture)
+        for text, makers, picture in (
+                ("CUDA_VISIBLE_DEVICES=0 server", ["amd"], "nvidia"),
+                ("server --device ROCm0", ["nvidia", "amd"], "amd"),
+                ("export HIP_VISIBLE_DEVICES=0,1", [], "amd"),
+                ("# cuda\nserver --device ROCm0 # not CUDA", ["nvidia", "amd"], "amd"),
+                ("server --device Vulkan0", ["amd"], "amd"),
+                ("server --device Vulkan0", ["nvidia"], "nvidia"),
+                ("HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0 server", ["amd"], "amd"),
+                ("server chips.gguf", [], "")):
+            self.assertEqual(app.gpu_maker(self.launcher(text, "c.sh"), makers), picture, text)
+        for maker in app.GPU_MAKERS:
+            self.assertTrue((app.APP_DIR / f"icons/{maker}-gpu.svg").is_file())
+
+    def test_icons_that_come_with_the_app(self):
+        icons = sorted(app.ENGINE_ICONS.glob("*.svg"))
+        self.assertEqual(len(icons), 8)
+        for icon in icons:
+            app.save_engine(None, icon.stem, "", str(icon))
+            self.assertEqual((app.LOGO_DIR / app.CATEGORIES[icon.stem]["logo"]).read_bytes(), icon.read_bytes())
+        app.save_engine("chip", "chip", "", "")  # clearing deletes the app's copy only
+        self.assertTrue(all(icon.is_file() for icon in icons))
+
+    def test_monitor_page_of_an_engine(self):
+        key = self.launcher("vllm serve x")
+        app.save_engine(None, "vLLM", "", None, monitor="/metrics")
+        self.assertEqual(app.monitor_page(key, 8001), "http://localhost:8001/metrics")
+        with self.assertRaisesRegex(ValueError, "web address"):
+            app.save_engine("vLLM", "vLLM", "", None, monitor="file:///etc/passwd")
+        app.save_engine("vLLM", "vLLM", "", None)
+        self.assertEqual(app.monitor_page(key, 8001), "")
+
+    def test_removal_tells_what_is_lost_and_kept(self):
+        key = self.launcher("vllm serve x")
+        app.save_engine(None, "vLLM", "", str(app.ENGINE_ICONS / "bolt.svg"), repo="https://github.com/a/b")
+        told = app.removal_text((key,), "vLLM")
+        for part in ("the engine and its launcher\n•  go.sh", "Forgotten: its logo and GitHub address\n", "Kept on disk", "add the engine again and import"):
+            self.assertIn(part, told)
+        self.assertNotIn("Forgotten", app.removal_text((key,)))
+        self.assertIn("page of vLLM", app.removal_text((key,)))
+        app.save_engine(None, "Bare", "", None)
+        self.assertIn("It has no launchers", app.removal_text((), "Bare"))
+        self.assertNotIn("Forgotten", app.removal_text((), "Bare"))
+
+    def test_slots_need_a_script_that_uses_them(self):
+        for text, expected in (('llama-server --parallel "${TOKENBURNER_SLOTS:-1}"', True), ("x --max-num-seqs $TOKENBURNER_SLOTS", True),
+                               ('SLOTS="${PYROCLAST_SLOTS:-1}"  # chats', True), ("x --parallel 4 # ${TOKENBURNER_SLOTS}", False),
+                               ("# ${TOKENBURNER_SLOTS}", False), ("x $TOKENBURNER_SLOTS_OLD", False)):
+            self.assertEqual(app.takes_slots(self.launcher(text, "s.sh")), expected, text)
+
+    def test_saved_slots(self):
+        app.write_json(app.SLOTS_FILE, {"a": 1, "b": 16, "c": 10000, "d": 0, "e": "4", "f": True, "g": 7})
+        self.assertEqual(app.load_slots(), {"a": 1, "b": 16, "g": 7})
+
+    def test_import_tells_the_slots(self):
+        for text, expected in (("srv --parallel 4", "Slots: 4, fixed in the script."), ("srv", "Slots: none found, so the engine decides"),
+                               ('srv -np "${TOKENBURNER_SLOTS:-3}"', "Slots: 3. You can change them with a slider.")):
+            self.assertIn(expected, app.import_text(self.launcher(text), "Any"), text)
+
+    def test_graphics_memory(self):
+        for name, total in (("renderD128", 24), ("renderD129", 2), ("renderD130", 24)):
+            device = self.root / "drm" / name / "device"
+            device.mkdir(parents=True)
+            (device / "mem_info_vram_total").write_text(str(total * 2**30))
+            (device / "mem_info_vram_used").write_text(str(2**30))
+        cards = app.amd_gpus(self.root / "drm")  # the small one is built into the processor
+        self.assertEqual([read() for _, read in cards], [(2**30, 24 * 2**30)] * 2)
+        answer = Mock(stdout="NVIDIA GeForce RTX 4090, 1024, 24564\nOdd, One, [N/A], [N/A]\n")
+        with patch.object(app.shutil, "which", lambda _: None):
+            cards = app.NvidiaGpus()
+        with patch.object(app.subprocess, "run", return_value=answer):
+            self.assertEqual(cards.ask(), [("NVIDIA GeForce RTX 4090", (1024 * 2**20, 24564 * 2**20)), ("Odd, One", None)])
+        with patch.object(app.subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 1)):
+            self.assertEqual(cards.ask(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

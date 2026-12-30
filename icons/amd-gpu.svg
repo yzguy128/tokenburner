@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 26" width="40" height="26">
+  <title>AMD Radeon GPU</title>
+  <path d="M1 2h4v22" fill="none" stroke="#c4cdd0" stroke-width="2" stroke-linecap="round"/>
+  <path d="M10 20v4h10v-4m2 0v4h7v-4" fill="#dfac69"/>
+  <rect x="5" y="4" width="34" height="17" rx="3" fill="#27181a" stroke="#ff655d" stroke-width="1.6"/>
+  <circle cx="15" cy="12.5" r="6.1" fill="#101415" stroke="#f1766d"/>
+  <g transform="translate(15 12.5)" fill="#dce2e3">
+    <path d="M0 0Q-4-1-2-4.5Q1-5 0 0M0 0Q1-4 4.5-2Q5 1 0 0M0 0Q4 1 2 4.5Q-1 5 0 0M0 0Q-1 4-4.5 2Q-5-1 0 0"/>
+    <circle r="1.5"/>
+  </g>
+  <path fill="#ff655d" d="M25 7h11v11l-3.3-3.3v-4.4h-4.4zM25 14l3-3v4h4l-3 3h-4z"/>
+</svg>

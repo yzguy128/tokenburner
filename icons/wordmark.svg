@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="104" viewBox="141 26 1000 325" role="img" aria-label="tokenburner">
+  <g fill="#3A464C">
+    <rect x="145" y="112" width="130" height="60" rx="12"/>
+    <rect x="287" y="112" width="76" height="60" rx="12"/>
+    <rect x="375" y="112" width="164" height="60" rx="12"/>
+    <rect x="551" y="112" width="98" height="60" rx="12" fill="#46382F"/>
+  </g>
+  <rect x="661" y="112" width="120" height="60" rx="12" fill="#744733"/>
+  <path d="M793 160V104C793 86 802 74 814 64C816 80 822 88 832 92C830 68 842 46 866 30C864 58 886 68 892 92C900 86 904 78 904 66C920 78 927 90 927 108V160Q927 172 915 172H805Q793 172 793 160Z" fill="#BF7350"/>
+  <path d="M826 172C820 144 846 130 858 104C864 130 896 142 892 172Z" fill="#C9A06A"/>
+  <g fill="#BF7350">
+    <rect x="943" y="128" width="44" height="44" rx="9"/>
+    <rect x="1003" y="104" width="28" height="28" rx="6"/>
+    <rect x="1056" y="80" width="18" height="18" rx="4"/>
+    <rect x="1084" y="126" width="12" height="12" rx="3"/>
+  </g>
+  <g fill="#C9A06A">
+    <rect x="1002" y="150" width="22" height="22" rx="5"/>
+    <rect x="960" y="88" width="16" height="16" rx="4"/>
+    <rect x="1050" y="124" width="14" height="14" rx="3"/>
+    <rect x="1110" y="60" width="10" height="10" rx="2"/>
+  </g>
+  <!-- Wordmark drawn as strokes, so no font is needed -->
+  <g transform="translate(154 334) scale(1.26)" fill="none" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
+    <g stroke="#CFD4D3">
+      <path d="M14-84V-20a20 20 0 0 0 20 20H42M0-60H40"/>
+      <path transform="translate(73)" d="M0-36a24 24 0 0 1 48 0v12a24 24 0 0 1-48 0z"/>
+      <path transform="translate(146)" d="M4-90V0M44-60 4-22M20-37 46 0"/>
+      <path transform="translate(219)" d="M0-30H48V-36a24 24 0 0 0-48 0v12a24 24 0 0 0 24 24H42"/>
+      <path transform="translate(292)" d="M0 0V-60M0-36a24 24 0 0 1 48 0V0"/>
+    </g>
+    <g stroke="#BF7350">
+      <path transform="translate(365)" d="M0-90V-24a24 24 0 0 0 48 0v-12a24 24 0 0 0-48 0"/>
+      <path transform="translate(438)" d="M0-60V-24a24 24 0 0 0 48 0M48-60V0"/>
+      <path transform="translate(511)" d="M6 0V-60M6-34a26 26 0 0 1 26-26H42"/>
+      <path transform="translate(584)" d="M0 0V-60M0-36a24 24 0 0 1 48 0V0"/>
+      <path transform="translate(657)" d="M0-30H48V-36a24 24 0 0 0-48 0v12a24 24 0 0 0 24 24H42"/>
+      <path transform="translate(730)" d="M6 0V-60M6-34a26 26 0 0 1 26-26H42"/>
+    </g>
+  </g>
+</svg>

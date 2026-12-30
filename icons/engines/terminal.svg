@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Terminal</title>
+  <rect x="3" y="3" width="58" height="58" rx="15" fill="#263034"/>
+  <path d="M17 21l12 11-12 11M34 44h14" fill="none" stroke="#c3d0d5" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
