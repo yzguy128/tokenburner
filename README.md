@@ -5,7 +5,37 @@ Start, stop and switch llama.cpp, vLLM, or anything else you start with a Bash s
 See what is new on GitHub, let your own model compare it with your local changes, then update.<br>
 For Linux, with AMD and NVIDIA cards.</p>
 
-<p align="center"><img src="docs/main.png" alt="The main window: favorites and engines on the left, the models on the right, memory at the bottom" width="860"></p>
+<p align="center"><img src="docs/main.png" alt="The main window: the running engine on top, favorites of several engines with their graphics cards, and memory at the bottom" width="760"></p>
+
+<p align="center"><sub>The pictures show example engines and models.</sub></p>
+
+## ✨ New in 1.4
+
+| | |
+|---|---|
+| 🐙 **Engines from GitHub** | Paste a link. The app checks your tools, builds the engine where you want it, and adds it with its icon. |
+| 🧰 **Fetch missing tools** | One click installs what a build still needs. It turns green when it is there. |
+| 🏠 **Default model** | Try another model; when nobody uses it any more, your everyday model comes back. |
+| 🤖 **Your own model helps** | It reads build guides and new commits for you. None running? Start a favorite right there. |
+| 🎴 **A richer running card** | Graphics cards, slots, port and context length at a glance. |
+| 📁 **Folder button** | Opens an engine's folder from its page. |
+| 🪶 **Lighter** | About 40 MB of memory, where 1.3 took 93 to 119 MB. |
+
+### 🐙 From a GitHub link to a built engine
+
+<p align="center"><img src="docs/add-engine.gif" alt="Animation: paste a GitHub address, fetch a missing tool, read the model's advice, build, and the new engine appears in the list with its icon" width="640"></p>
+
+### 🔁 Switch models with two clicks
+
+Tokenburner stops the running engine, waits until the graphics memory is free, and starts the next one.
+
+<p align="center"><img src="docs/switch.gif" alt="Animation: switching from a model on two cards to one on a single card, while the memory bars follow" width="560"></p>
+
+### 🏠 Your everyday model comes back by itself
+
+Pick a default model and a time. When another model has had no chat for that long, the app returns to yours. **Stay** keeps the other one on.
+
+<p align="center"><img src="docs/return.png" alt="The running engine's card counts down: returns to Qwen4 35B in 18 min, with a Stay button" width="620"></p>
 
 ## Why we made it
 
@@ -15,7 +45,9 @@ and what is still holding the graphics memory.
 
 Tokenburner puts all of that in one window. You keep your own engines and scripts; the app keeps track of them.
 
-## Features
+## All features
+
+### 🚀 Run
 
 - **One list for all your models.** The app reads the model, quant, drafter, GPU layout and port from each
   launcher script, without running it.
@@ -24,47 +56,43 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 - **Default model.** Choose the model you use every day. When another one is running and nobody uses it for 30 minutes, or the time you set,
   the app starts your default model again. **Stay** keeps the other one on. The card in the
   sidebar shows what it does right now. It is off until you turn it on.
-- **Light.** About 40 MB of memory, no graphics memory, and under 2% of one processor core while an engine runs.
-- **Sorted for you.** Import a launcher on an engine's page. If the script starts another engine in your list, the app
-  tells you and puts it there instead.
 - **Start, stop and switch.** Switch stops the running engine, waits until it is gone, and starts the next one.
 - **Any port.** The app follows the engines it started on whatever port they use, and finds them again
   after you close and reopen it.
+- **Slots.** Set 1 to 16 chats at once with a slider next to a model, for every launcher that uses `TOKENBURNER_SLOTS`.
+  For the others, the app shows the number it finds in the script.
+- **Sorted for you.** Import a launcher on an engine's page. If the script starts another engine in your list, the app
+  tells you and puts it there instead.
+
+### 👀 See
+
+- **The running engine at a glance.** Its card shows the graphics cards, slots, port and the context length it was started with.
+- **GPU layout at a glance.** Red cards for AMD, green for NVIDIA; `||` means tensor parallel and `+` means layer split.
+- **Live memory.** System RAM, and the memory of up to four graphics cards.
+- **Labels.** A broken chain marks models labelled as uncensored, a magnifying glass with a cut chain those labelled as abliterated.
 - **Web pages when there are any.** Open appears once the engine's port serves a web page. Name a monitor page for an engine,
   such as `/metrics` or a Grafana address, and a Monitor button appears next to the running engine when that page answers.
   Engines with a dashboard of their own get Monitor without a setting, in place of Open; this works with Pyroclast for now.
-- **The running engine at a glance.** Its card shows the graphics cards, slots, port and the context length it was started with.
-- **Slots.** Set 1 to 16 chats at once with a slider next to a model, for every launcher that uses `TOKENBURNER_SLOTS`.
-  For the others, the app shows the number it finds in the script.
-- **GPU layout at a glance.** Red cards for AMD, green for NVIDIA; `||` means tensor parallel and `+` means layer split.
-- **Labels.** A broken chain marks models labelled as uncensored, a magnifying glass with a cut chain those labelled as abliterated.
-- **Live memory.** System RAM, and the memory of up to four graphics cards.
+- **Light.** About 40 MB of memory, no graphics memory, and under 2% of one processor core while an engine runs.
+
+### 🔧 Build and update
+
 - **Get an engine from GitHub.** Paste its address. The app reads how it is built, checks for the tools you need, and **Fetch**
   installs the missing ones in a terminal. You choose the folder and the graphics card; it downloads and builds the engine in a
   terminal and adds it to the list, with the icon from its repository. The model you are running reads the engine's guide and
   checks the build command. It knows CMake projects like llama.cpp and Rust projects; for others, enter the command from
   their guide.
 - **Update notices.** Give an engine its GitHub address and the app lists new commits.
-- **Tells you about its own updates.** Once a day it asks GitHub for a newer Tokenburner. See what is new, then let the app
-  update and restart itself.
 - **Updates with advice from your own model.** The model you are running compares the new commits with your local changes
   and launchers. If none is running, start a favorite right there. Then you choose: pull only, pull and rebuild, or leave it. Nothing is sent to an online AI.
 - **Undo an engine update.** Before a rebuild the app keeps a copy of the program you have. One click puts the program, the code and
   your local changes back. If the rebuild fails, the terminal offers it right away.
 - **A test question after a rebuild.** The first time the rebuilt engine runs, the app asks it an easy sum. If the answer is wrong, it offers
   to undo the update.
+- **Tells you about its own updates.** Once a day it asks GitHub for a newer Tokenburner. See what is new, then let the app
+  update and restart itself.
 
-| Import a launcher | Add or edit an engine |
-|---|---|
-| ![The import window shows the engine, model and port, and that another launcher uses the same model](docs/import.png) | ![The engine window with name, folder, GitHub address and logo](docs/engine.png) |
-
-<p align="center"><img src="docs/favorites.png" alt="The Favorites page with models of two engines" width="860"></p>
-
-<p align="center"><img src="docs/switch.png" alt="The question shown before switching to another model" width="560"></p>
-
-<p align="center"><img src="docs/update.png" alt="The update window with the model's advice and the choices Pull only, and Pull and rebuild" width="640"></p>
-
-## Safeguards
+## 🛡️ Safeguards
 
 - **Your models are never deleted.** Removing a launcher or engine only takes it off the list. The app first
   shows what goes, which settings are forgotten, and what stays. Scripts, engines and
@@ -203,7 +231,8 @@ More slots need more graphics memory or leave less context for each chat, depend
 
 ## What has been tested
 
-Developed and tried on Ubuntu 24.04 with two AMD RX 7900 XTX cards. NVIDIA memory reading is only tested with sample `nvidia-smi` output,
+Developed and tried on Ubuntu 24.04 with two AMD RX 7900 XTX cards, where the app also built llama.cpp for ROCm. **Fetch** was only tried
+with a stand-in for the real install, and CUDA and Vulkan builds have not been tried. NVIDIA memory reading is only tested with sample `nvidia-smi` output,
 and other systems and terminals have not been tried yet. Reports are welcome in the issues.
 
 ## Tests

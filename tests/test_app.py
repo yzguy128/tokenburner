@@ -247,18 +247,18 @@ class AppTests(unittest.TestCase):
         def state():
             return app.EngineApp.fallback_state(panel)
         watch.load = Load(1, 0, 0, "")
-        self.assertEqual(state(), ("Default · returns in 20 min", True))
+        self.assertEqual(state(), ("Default · back in 20 min", True))
         watch.load = Load(1, 1, 0, "")
-        self.assertEqual(state(), ("Default · waits for a chat", True))
+        self.assertEqual(state(), ("Default · chat running", True))
         panel.stay.add((now, 9))
         self.assertEqual(state(), ("Default · paused by Stay", False))
         panel.stay.clear()
         watch.page, watch.load, watch.tries = None, None, 4
-        self.assertEqual(state(), ("Default · cannot see chats", False))
+        self.assertEqual(state(), ("Default · no chat info", False))
         panel.running = {default: Running(default, 10, 8001, (10,))}
         self.assertEqual(state(), ("Default · running", True))
         panel.running = {}
-        self.assertEqual(state(), ("Default · after 30 min idle", True))
+        self.assertEqual(state(), ("Default · if 30 min idle", True))
         Path(default).unlink()
         self.assertFalse(state()[1])
         panel.fallback = "", 30
