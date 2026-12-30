@@ -213,7 +213,7 @@ More slots need more graphics memory or leave less context for each chat, depend
 - The app can update engines that are git clones. For any other install it only lists the commits, counting from the day
   you add the address.
 - **Pull and rebuild** runs the build command shown in the window. The app suggests one for engines that you built there with CMake
-  or Cargo before. For others the running model looks for one in the engine's guide, or you enter it once. The code from before
+  or Cargo before. For others it links to the engine's GitHub page, and you enter the command once. The code from before
   is also kept in git under `refs/tokenburner/backup/`.
 - **Undo update** goes back one update, as long as you have not pulled or committed in the engine's folder since. It keeps the programs of CMake and
   Cargo builds; anything else has to be built again after the undo.

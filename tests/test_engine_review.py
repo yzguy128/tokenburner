@@ -134,16 +134,12 @@ class ReviewTests(unittest.TestCase):
         def built(name, home):
             (self.mine / name).mkdir()
             (self.mine / name / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={home}\n")
-        (self.mine / "setup.sh").write_text("")
-        self.assertIn("setup.sh", eu.no_build_command(self.mine))
         built("build-old", "/somewhere/else")
         built("build-other", f"{self.mine.resolve()}-2")
         self.assertEqual(eu.build_command(self.mine), "")
         built("build-a-part", self.mine.resolve() / "tools/vision")
         built("build-main", self.mine.resolve() / "engine")
         self.assertIn("--build build-main ", eu.build_command(self.mine))
-        (self.mine / "Cargo.toml").write_text("")
-        self.assertIn("not built in this folder yet", eu.no_build_command(self.mine))
 
     def test_programs_that_run_from_a_folder(self):
         import shutil

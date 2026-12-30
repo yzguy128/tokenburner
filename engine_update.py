@@ -156,16 +156,6 @@ def build_command(folder, launchers=()):
     return ""
 
 
-def no_build_command(folder):
-    """Why build_command() has nothing to suggest."""
-    folder = Path(folder)
-    if any((folder / name).exists() for name in ("CMakeLists.txt", "Cargo.toml")):
-        return "Left empty: this engine was not built in this folder yet, so the app does not know with which options."
-    own = [name for name in ("setup.sh", "build.sh", "install.sh", "Makefile") if (folder / name).is_file()]
-    return "Left empty: the app does not know how this engine is built." + (
-        f" It has {' and '.join(own)}; its guide on GitHub tells more." if own else " Its guide on GitHub tells more.")
-
-
 def update(source, commit, launchers=()):
     """Move an engine's clone to commit and keep local changes, local commits and launchers.
 

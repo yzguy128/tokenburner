@@ -1380,7 +1380,7 @@ class EngineApp(Gtk.Application):
         launchers = [] if version else sorted(key for key in IMPORTS if family(key) == source.name)
         folder = source.folder if clone else next((f for _, f in category_folders(source.name, launchers)), None)
         build = "" if version else CATEGORIES[source.name].get("build", "") or (engine_update.build_command(folder, launchers) if clone else "")
-        servers, compared, chats, suggested = [], [], [], [""]
+        servers, compared, chats = [], [], []
 
         dialog = Gtk.Dialog(transient_for=self.window, modal=True, title=f"Update {source.name}", default_width=700)
         dialog.add_css_class("panel")
@@ -1426,13 +1426,14 @@ class EngineApp(Gtk.Application):
         elif clone:
             content.append(label("Build command, run in the engine folder", "subtle"))
             content.append(command)
-            why = wrapped("" if build else engine_update.no_build_command(folder), "subtle")
-            why.set_visible(not build)
-            content.append(why)
-            use = button("Use this command", lambda: (command.set_text(suggested[0]), why.set_visible(False), use.set_visible(False)))
-            use.set_halign(Gtk.Align.START)
-            use.set_visible(False)
-            content.append(use)
+            if not build:
+                content.append(wrapped("The build command could not be detected. Check the GitHub repository for instructions, "
+                                       "then enter the command here to continue.", "accent"))
+                page = source.url + (f"/tree/{source.branch}" if source.branch else "")
+                link = button(page, lambda: self.open_page(page), "quiet")
+                link.set_tooltip_text("Open the repository in the browser")
+                link.set_halign(Gtk.Align.START)
+                content.append(link)
             content.append(wrapped("Pull only: new code, no compiling.   Pull and rebuild: new code, then this command in a terminal.\n"
                                    f"Both stop {source.name} first if it runs, and keep your launchers and local changes.", "subtle"))
         content.append(error)
@@ -1450,15 +1451,6 @@ class EngineApp(Gtk.Application):
                 scroll.set_visible(True)
                 height = advice.measure(Gtk.Orientation.VERTICAL, scroll.get_width())[1]
                 scroll.set_min_content_height(max(230, min(height, 440)))
-            return False
-
-        def suggest(name, text):
-            """A build command from the model. It is only used if the user takes it."""
-            if not closed and not command.get_text().strip():
-                suggested[0] = text
-                why.set_text(f"{name} suggests this from the engine's guide. Check it first; it can be wrong:\n{text}" if text else
-                             f"{engine_update.no_build_command(folder)} {name} found no command either.")
-                use.set_visible(bool(text))
             return False
 
         def decide():
@@ -1505,14 +1497,6 @@ class EngineApp(Gtk.Application):
                 except Exception as exc:  # whatever a server answers, the user can still decide
                     GLib.idle_add(show, who, f"No complete advice from the model: {exc}")
                 GLib.idle_add(decide)
-                if build or version or not clone or closed:
-                    return
-                GLib.idle_add(show, why, f"Left empty: the app does not know how this engine is built. {name} is reading its guide…")
-                try:
-                    text = engine_build.suggest(source, commits[0].id, gpu_makers(), lambda prompts: chat.ask(prompts, lambda _: None))
-                except Exception:  # as above
-                    text = ""
-                GLib.idle_add(suggest, name, text)
             threading.Thread(target=run, daemon=True).start()
 
         def response(_, result):

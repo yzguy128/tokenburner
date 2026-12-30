@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import engine_update
-from engine_review import LIMITS, cut
+from engine_review import cut
 from engine_update import Source, git
 
 JOBS = engine_update.TRACKERS.with_name("builds")  # one file for each build that the app has not dealt with yet
@@ -81,24 +81,12 @@ def look(address):
         except RuntimeError as exc:
             raise RuntimeError(f"Could not read {url}" + (f", branch {branch}" if branch else "")
                                + f". Check the address and the connection.\n{exc}") from exc
-        return plan_at(source, "HEAD", url, branch)
 
-
-def plan_at(source, commit, url, branch):
-    """The Plan for a commit that a clone has."""
-    def read(name):
-        done = git(source, "show", f"{commit}:{name}", check=False)
-        return done.stdout if not done.returncode else ""
-    names = set(git(source, "ls-tree", "--name-only", "-z", commit).split("\0"))
-    return plan(url, branch, names, read)
-
-
-def suggest(source, commit, makers, ask):
-    """The build command a model finds for an engine that is installed already, or "". ask(prompts): its answer."""
-    here = plan_at(source, commit, source.url, source.branch)
-    backend = best_backend(here, makers)
-    proposed, found = command(here, backend), tools(here, backend, source.folder)
-    return advised(ask([for_model(here, backend, found, proposed, makers, limit) for limit in LIMITS]))[1]
+        def read(name):
+            done = git(source, "show", f"HEAD:{name}", check=False)
+            return done.stdout if not done.returncode else ""
+        names = set(git(source, "ls-tree", "--name-only", "-z", "HEAD").split("\0"))
+        return plan(url, branch, names, read)
 
 
 def plan(url, branch, names, read):
