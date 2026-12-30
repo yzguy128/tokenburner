@@ -74,6 +74,24 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 | Fedora | `sudo dnf install python3-gobject gtk4 git iproute` |
 | Arch | `sudo pacman -S python-gobject gtk4 git iproute2` |
 
+### For Pull and rebuild
+
+**Pull only** needs nothing more. **Pull and rebuild** compiles the engine on your computer, so it also needs:
+
+- An engine folder that is a git clone and that you have built there once before
+- The tools that engine is built with:
+
+| Engine built with | You need |
+|---|---|
+| CMake, like llama.cpp | `cmake` and a C++ compiler. Ubuntu, Debian: `sudo apt install build-essential cmake` |
+| Cargo (Rust) | Rust and Cargo, from [rustup.rs](https://rustup.rs) |
+| Anything else | What the engine's own build guide asks for |
+
+- For a build that uses the graphics card, its developer kit: ROCm or the Vulkan SDK for AMD, the CUDA Toolkit or the Vulkan SDK
+  for NVIDIA. The graphics driver alone is not enough.
+
+If you built the engine on this computer yourself, you most likely have all of this already.
+
 ## Run
 
 ```bash
