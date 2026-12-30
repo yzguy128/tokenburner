@@ -63,6 +63,8 @@ Tokenburner puts all of that in one window. You keep your own engines and script
   after you close and reopen it.
 - **Slots.** Set 1 to 16 chats at once with a slider next to a model, for every launcher that uses `TOKENBURNER_SLOTS`.
   For the others, the app shows the number it finds in the script.
+- **Your first launcher, written for you.** Choose a model that is on your computer, and the app writes the script for llama.cpp or vLLM.
+  For other engines a running model looks in the engine's guide. You see the script before it is saved.
 - **Sorted for you.** Import a launcher on an engine's page. If the script starts another engine in your list, the app
   tells you and puts it there instead.
 
@@ -174,18 +176,20 @@ Set `TOKENBURNER_NO_RELEASE_CHECK=1` to turn the check off.
 
 ## First steps
 
-1. Write a launcher, a Bash script that starts one engine with one model:
-
-   ```bash
-   #!/usr/bin/env bash
-   exec ~/llama.cpp/build/bin/llama-server \
-     -m ~/models/Qwen4-35B-A3B-UD-Q4_K_XL.gguf --port 8080
-   ```
-
-2. Choose **Add engine…**, then **On this computer**. Give the engine a name and its folder, and if you like its GitHub address
+1. Choose **Add engine…**, then **On this computer**. Give the engine a name and its folder, and if you like its GitHub address
    and a logo. No engine yet? Choose **From GitHub**, and the app downloads and builds one for you.
    No logo at hand? Pick one of the eight icons that come with the app.
-3. On the engine's page, choose **Import launcher…** and pick the script.
+2. On the engine's page, choose **Create launcher…** and pick a model. The app looks for models in `~/models`, `~/Downloads` and the
+   folders of Hugging Face, llama.cpp and LM Studio; any other file can be chosen too. **Create and start** saves the script and runs it.
+   If the engine then ends with an error, its terminal stays open and names the likely cause.
+
+Have a launcher already? Choose **Import launcher…** instead. It is a Bash script that starts one engine with one model:
+
+```bash
+#!/usr/bin/env bash
+exec ~/llama.cpp/build/bin/llama-server \
+  -m ~/models/Qwen4-35B-A3B-UD-Q4_K_XL.gguf --port 8080
+```
 
 **Only import scripts and build engines you trust.** Both run with your user's rights.
 

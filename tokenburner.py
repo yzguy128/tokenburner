@@ -26,6 +26,7 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk
 import app_release
 import engine_build
 import engine_icon
+import engine_launch
 import engine_load
 import engine_page
 import engine_process
@@ -57,6 +58,8 @@ SLOT_SETTINGS = "TOKENBURNER_SLOTS", "PYROCLAST_SLOTS"  # what a script may use 
 LOGO_DIR = CONFIG / "logos"
 ENGINE_ICONS = APP_DIR / "icons/engines"  # to choose from, for engines without a logo of their own
 OTHER = "Other"
+LAUNCHERS = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "tokenburner/launchers"  # for new ones, if there is no better place
+MODELS_PAGE = "https://huggingface.co/models?pipeline_tag=text-generation&library={}&sort=trending"
 FALLBACK_FILE = CONFIG / "default-model.json"  # the launcher to go back to when another one is idle
 MINUTES = 1, 24 * 60  # of idle time that can be chosen
 STUCK = 300  # seconds in which an answer did not get on before the app says so
@@ -431,6 +434,25 @@ def new_engine_place():
     return Path(most) if most and folders.count(most) * 2 >= len(folders) and os.access(most, os.W_OK) else Path.home()
 
 
+def new_launcher_place():
+    """The folder for a launcher that the app writes: where most of the others are, or its own."""
+    folders = [str(Path(key).parent) for key in sorted(IMPORTS)]
+    most = max(folders, key=folders.count, default="")
+    return Path(most) if most and folders.count(most) * 2 >= len(folders) and os.access(most, os.W_OK) else LAUNCHERS
+
+
+def model_places():
+    """The folders to look for models in: the usual ones and those of the models that launchers use."""
+    used = [file.parent for key in sorted(IMPORTS) for file in (launcher_files(key, MODELS) or {}).get("Model", ())]
+    return [MODELS, *engine_launch.PLACES, *dict.fromkeys(used)]
+
+
+def free_port(first):
+    """The first port from this one on that no program and no launcher uses."""
+    used = {engine_process.launcher_port(key, MODELS) for key in IMPORTS} | {port for ports in engine_process.listeners().values() for port in ports}
+    return next(port for port in range(first, 65536) if port not in used and not engine_process.answers(port))
+
+
 def engine_versions(folders):
     """{folder: (short commit, "+" with local edits, title, age)} of the folders that are git clones."""
     found = {}
@@ -668,6 +690,7 @@ image.folder:hover {color:#ff995e;}
 .suggestion {background:#1a120d; border:1px solid #a35a31; border-radius:7px; padding:14px;}
 .suggestion .command {font-family:monospace; font-size:13px; background:#080c0d; border-radius:4px; padding:10px;}
 .live {background:#101415; border-left:3px solid #ff8745;}
+.panel textview, .panel textview text {background:#0d1213; color:#edf0f1;}
 .panel separator {background:#262c2e; min-height:1px;}
 .panel progressbar trough {background:#303738; border:none; min-height:5px;}
 .panel progressbar progress {background:#ff8745; border:none; min-height:5px; min-width:5px;}
@@ -1739,7 +1762,7 @@ class EngineApp(Gtk.Application):
                 title, text = "Starting engine…", profile(self.pending[0])[0]
             elif not IMPORTS:  # one may run, but only those of imported launchers are noticed
                 title, text = "No running engine detected", (
-                    "Do you have one running already? Add that engine and import its launcher by hand first.\n"
+                    "Do you have one running already? Add that engine and create or import its launcher first.\n"
                     "Then Tokenburner can help you add more engines and install future updates.")
             info.append(label(title, "strong"))
             text = label(text, "subtle")
@@ -2007,7 +2030,7 @@ class EngineApp(Gtk.Application):
         if not groups:
             self.head.append(label("No engines yet", "heading"))
             start = box(True, 12, 14)
-            start.append(label("Add an engine first. It gets a page of its own, where you import its launchers:\n"
+            start.append(label("Add an engine first. It gets a page of its own, where you create or import its launchers:\n"
                                "the Bash scripts that each start it with one model.", "subtle"))
             first = button("Add engine…", self.add_engine, "go")
             first.set_halign(Gtk.Align.START)
@@ -2028,13 +2051,19 @@ class EngineApp(Gtk.Application):
             back.set_tooltip_text("Put back the code and the program from before the last update")
             self.head.append(back)
         if self.selected in CATEGORIES:
+            self.head.append(button("Create launcher…", lambda n=self.selected: self.create_launcher(n)))
             self.head.append(button("Import launcher…", lambda n=self.selected: self.import_launcher(n)))
             self.head.append(button("Edit engine…", lambda n=self.selected: self.edit_engine(n), "quiet"))
         if not chosen:
             self.head.append(self.trash(ids, self.selected, self.selected))
         if not ids:
-            empty = box(pad=14)
-            empty.append(label(f"No launchers yet. Choose Import launcher… to add a script that starts {self.selected}.", "subtle"))
+            empty = box(True, 12, 14)
+            empty.append(label(f"No launchers yet. A launcher is a small script that starts {self.selected} with one model.\n"
+                               "Choose a model and let the app write it, or import a script that you have.", "subtle"))
+            if self.selected in CATEGORIES:
+                first = button("Create launcher…", lambda n=self.selected: self.create_launcher(n), "go")
+                first.set_halign(Gtk.Align.START)
+                empty.append(first)
             self.rows.append(empty)
         listed = ids if chosen else sorted(ids, key=profile)
         slots = any(takes_slots(k) or launcher_slots(k, MODELS) for k in listed)
@@ -2316,6 +2345,217 @@ class EngineApp(Gtk.Application):
                      "Only import scripts you trust.",
                      "Import", lambda: self.add_launcher(path, import_target(path, page)))
         chooser.open(self.window, None, chosen)
+
+    def create_launcher(self, page):
+        """Write a launcher: by the app for llama.cpp and vLLM, with the help of a running model for other engines."""
+        dialog, content, error = self.form(f"Create a launcher for {page}", "Create")
+        dialog.set_default_size(680, -1)
+        dialog.get_widget_for_response(Gtk.ResponseType.OK).remove_css_class("suggested-action")
+        dialog.add_button("Create and start", Gtk.ResponseType.APPLY).add_css_class("suggested-action")
+        dialog.set_default_response(Gtk.ResponseType.APPLY)
+        for result in Gtk.ResponseType.OK, Gtk.ResponseType.APPLY:
+            dialog.set_response_sensitive(result, False)
+        keys = [key for key in sorted(IMPORTS) if family(key) == page]
+        folders = [folder for _, folder in category_folders(page, keys) if folder.is_dir()]
+        repo = CATEGORIES[page].get("repo", "")
+        cards = [usage[1] for _, read in [*amd_gpus(), *NvidiaGpus().readers()] if (usage := read())]
+        closed, chats, helpers, models, known = [], [], [], [], [None, 0]  # known: the Server and the port
+
+        def note(text="", classes="subtle"):
+            item = label(text, classes)
+            item.set_wrap(True)
+            item.set_wrap_mode(2)
+            item.set_max_width_chars(74)
+            return item
+        content.append(label("Model", "subtle"))
+        line = box(gap=8)
+        picker = Gtk.DropDown(hexpand=True, enable_search=True, sensitive=False,
+                              expression=Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
+        picker.set_search_match_mode(Gtk.StringFilterMatchMode.SUBSTRING)
+        picker.update_property([Gtk.AccessibleProperty.LABEL], ["Model"])
+        line.append(picker)
+        about = note("Looking for models on this computer…")
+        site = button("Find a model on Hugging Face", lambda: self.open_page(MODELS_PAGE.format("safetensors" if known[0].kind == "vllm" else "gguf")), "quiet")
+        site.set_halign(Gtk.Align.START)
+        site.set_visible(False)
+
+        def choose():
+            chooser = Gtk.FileDialog(title="Choose a model")
+
+            def chosen(source, result):
+                try:
+                    path = (source.select_folder_finish if known[0].kind == "vllm" else source.open_finish)(result).get_path()
+                except GLib.Error as exc:
+                    if not exc.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
+                        error.set_text(str(exc))
+                    return
+                model = engine_launch.model_at(path) if path else None
+                if not model:
+                    error.set_text("Choose a folder with config.json and safetensors files." if known[0].kind == "vllm" else
+                                   "Choose a complete .gguf file. A model in parts needs all of them.")
+                    return
+                error.set_text("")
+                if model not in models:
+                    models.append(model)
+                show_models(models.index(model))
+            if known[0].kind == "vllm":
+                chooser.select_folder(dialog, None, chosen)
+            else:
+                chooser.open(dialog, None, chosen)
+        other = button("Choose a file…", choose)
+        other.set_sensitive(False)
+        line.append(other)
+        for item in line, about, site:
+            content.append(item)
+        content.append(label("Launcher script", "subtle"))
+        editor = Gtk.TextView(monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=10, bottom_margin=10, left_margin=10,
+                              right_margin=10, accepts_tab=False, sensitive=False)
+        editor.update_property([Gtk.AccessibleProperty.LABEL], ["Launcher script"])
+        scroll = style(Gtk.ScrolledWindow(min_content_height=170, max_content_height=300, propagate_natural_height=True), "surface")
+        scroll.set_child(editor)
+        content.append(scroll)
+        origin = note()
+        content.append(origin)
+        write = button("", lambda: ask(), "go")
+        write.set_halign(Gtk.Align.START)
+        write.set_visible(False)
+        aid = box(True, 8)
+        content.append(aid)
+        content.append(write)
+        content.append(error)
+
+        def model():
+            index = picker.get_selected()
+            return models[index] if index < len(models) else None
+
+        def show_text(text):
+            editor.get_buffer().set_text(text)
+
+        def show_models(index=0):
+            names = [f"{item.name()}  ·  {item.size / 2**30:.1f} GiB" for item in models]
+            picker.set_model(Gtk.StringList.new([f"{name}  ·  {Path(item.path).parent.name}" if names.count(name) > 1 else name
+                                                 for name, item in zip(names, models)]))
+            picker.set_sensitive(bool(models))
+            picker.set_selected(index)
+            changed()
+
+        def changed(*_):
+            if closed or not known[0]:
+                return
+            for chat in chats:
+                chat.cancel()
+            chosen = model()
+            for result in Gtk.ResponseType.OK, Gtk.ResponseType.APPLY:
+                dialog.set_response_sensitive(result, bool(chosen))
+            editor.set_sensitive(bool(chosen))
+            site.set_visible(not chosen)
+            if not chosen:
+                about.set_text("No model found for this engine. Download one" + (
+                    ", a folder with safetensors files," if known[0].kind == "vllm" else " as a .gguf file") + " and choose it here.")
+                return
+            about.set_text(chosen.path.replace(str(Path.home()), "~") + (
+                f"\nIt is larger than the memory of your graphics cards ({sum(cards) / 2**30:.0f} GiB), so it may be slow or not start."
+                if cards and chosen.size > sum(cards) else ""))
+            show_text(engine_launch.script(page, folders[0] if folders else Path.home(), known[0], chosen, known[1], cards))
+            origin.remove_css_class("accent")
+            origin.set_text(f"Written by the app: port {known[1]}, one chat at a time, only for programs on this computer. You can change it here."
+                            if known[0].kind else f"The app does not know how {page} is started. A running model can look in the engine's guide, "
+                            "or add the command yourself.")
+            write.set_visible(bool(helpers))
+
+        def ask():
+            chosen, (name, port) = model(), helpers[0]
+            write.set_sensitive(False)
+            origin.set_text(f"{name} is reading the engine's guide…")
+            chats.append(chat := engine_review.Chat(port))
+
+            def run():
+                try:
+                    programs = sorted({str(p) for key in keys for p in built_programs(key, MODELS) if os.path.isfile(p)}
+                                      | {str(p) for p in engine_update.programs(folders[0]) if ".so" not in p.name})[:20]
+                    options = sorted({flag for key in keys for flag in engine_review.flags(key)})[:120]
+                    answer = chat.ask([engine_launch.for_model(page, folders[0], programs, options, chosen, known[1], cards, limit)
+                                       for limit in engine_review.LIMITS], lambda _: None)
+                    notes, text = engine_launch.answered(answer, page, chosen)
+                except Exception as exc:  # whatever an engine answers, the window goes on
+                    notes, text = str(exc), ""
+                GLib.idle_add(done, chat, name, notes, text)
+            threading.Thread(target=run, daemon=True).start()
+
+        def done(chat, name, notes, text):
+            if not closed:
+                write.set_sensitive(True)
+                if not chat.cancelled:
+                    if text:
+                        show_text(text)
+                        origin.add_css_class("accent")
+                    origin.set_text((f"Suggested by your local model, {name}. It can be wrong, so read it and compare it with the engine's guide."
+                                     if text else f"{name} could not write a script.") + (f"\n{notes[:500]}" if notes else ""))
+            return False
+
+        def ready(key, port):
+            helpers.append((profile(key)[0], port))
+            write.set_label(f"Let {helpers[0][0]} write it")
+            write.set_visible(bool(model()))
+
+        def look():
+            try:
+                found = engine_launch.server(folders, (page, repo))
+                port = free_port(8000 if found.kind == "vllm" else 8080)
+                here = [item for item in engine_launch.find_models(model_places()) if item.kind == ("folder" if found.kind == "vllm" else "gguf")
+                        or not found.kind]
+            except Exception as exc:  # shown in the window
+                GLib.idle_add(lambda: closed or error.set_text(str(exc)))
+                return
+            GLib.idle_add(looked, found, port, here)
+
+        def looked(found, port, here):
+            if not closed:
+                known[:] = found, port
+                models.extend(here)
+                other.set_sensitive(True)
+                if found.kind == "vllm":
+                    other.set_label("Choose a folder…")
+                if not found.kind and folders:
+                    aid.append(self.helper("write this launcher", ready)[0])
+                if repo and not found.kind:
+                    link = button(repo, lambda: self.open_page(repo), "quiet")
+                    link.set_halign(Gtk.Align.START)
+                    aid.prepend(link)
+                fitting = [item for item in models if item.size < .85 * sum(cards)]  # the rest is for the chats
+                best = max(fitting or models, key=lambda item: item.size if fitting else -item.size, default=None)
+                show_models(models.index(best) if best else 0)
+            return False
+        picker.connect("notify::selected", changed)
+
+        def response(_, result):
+            if result not in (Gtk.ResponseType.OK, Gtk.ResponseType.APPLY):
+                dialog.destroy()
+                return
+            text = editor.get_buffer().props.text
+            if why := engine_launch.problem(text):
+                error.set_text(why)
+                return
+            try:
+                path = engine_launch.save(new_launcher_place(), page, model(), text)
+            except OSError as exc:
+                error.set_text(f"Could not save the launcher: {exc}")
+                return
+            dialog.destroy()
+            self.add_launcher(path, page)
+            if path in IMPORTS:
+                self.status.set_text(f"Created {path.replace(str(Path.home()), '~')}")
+                if result == Gtk.ResponseType.APPLY:
+                    self.change(path)
+
+        def gone(_):
+            closed.append(True)
+            for chat in chats:
+                chat.cancel()
+        dialog.connect("destroy", gone)
+        dialog.connect("response", response)
+        dialog.present()
+        threading.Thread(target=look, daemon=True).start()
 
     def add_launcher(self, path, engine):
         try:
@@ -3081,6 +3321,8 @@ class EngineApp(Gtk.Application):
         try:
             subprocess.Popen(engine_process.in_terminal(
                 shutil.which, describe(key), Path(key).parent,
+                ["env", *slots, sys.executable, str(APP_DIR / "engine_launch.py"), "run", key, engine_process.MARK]
+                if engine_launch.MARKER in script_text(key) else  # written by the app, so it explains errors to a beginner
                 ["env", f"{engine_process.MARK}={key}", *slots, "bash", key]), cwd=Path(key).parent, start_new_session=True)
         except OSError as exc:
             self.status.set_text(str(exc))

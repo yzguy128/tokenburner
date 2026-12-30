@@ -120,6 +120,7 @@ have them choose **Copy instructions** there and follow that text. In any case:
 | `engine_names.py` | Adds words that tell launchers of the same model apart |
 | `app_release.py` | The app's version, the look for a newer release, and the update to it. Raise `VERSION` before tagging a release |
 | `engine_update.py` | Looks for new commits on GitHub, updates a clone, and undoes the last update |
+| `engine_launch.py` | Finds models, writes a user's first launcher, and explains why one of these ended |
 | `engine_load.py` | Asks a running engine how many chats it answers, and tells how long it is idle |
 | `engine_page.py` | Finds out if a web page answers |
 | `engine_review.py` | Asks the running model to compare an update with local changes, and asks a rebuilt engine a test question |
