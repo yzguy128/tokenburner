@@ -173,6 +173,12 @@ class AppTests(unittest.TestCase):
         self.assertEqual(slider.get_value(), 4)
         self.assertEqual(side.get_last_child().get_text(), "4 slots")
 
+    def test_coming_soon_disables_the_button_and_says_so(self):
+        create = app.button("Create launcher…", Mock())
+        area = app.coming_soon(create)
+        self.assertFalse(create.get_sensitive())
+        self.assertEqual(area.get_last_child().get_text(), "Coming soon")
+
     def test_favorites(self):
         keys = [self.launcher(f"vllm serve org/{name}-7B-AWQ", f"{name}.sh") for name in ("Foo", "Bar", "Baz")]
         app.save_engine(None, "vLLM", "", None)

@@ -28,8 +28,7 @@ For Linux, with AMD and NVIDIA cards.</p>
 
 | | |
 |---|---|
-| 📝 **Your first launcher, written for you** | Choose a model, and the app writes the script for llama.cpp or vLLM. For other engines your running model can try, from the engine's guide. |
-| 💡 **Errors in plain words** | If a launcher the app wrote fails, its terminal stays open and names the likely cause. |
+| 📝 **Create launcher** *(coming soon)* | Switched off for now, while we work on a guided setup. Import a launcher instead. |
 | 🔨 **Build commands found for you** | The app recognizes how you built an engine. If it can't, your running model looks in the guide, and the app fits in your own build folder. |
 | 🎛️ **Every graphics card** | Memory bars for 4, 6, 8 or more cards, in a window of the same size. |
 | 📁 **Folder icons** | Open an engine's folder from its page, for example to be sure before you delete it yourself. |
@@ -92,10 +91,7 @@ Tokenburner puts all of that in one window. You keep your own engines and script
   after you close and reopen it.
 - **Slots.** Set 1 to 16 chats at once with a slider next to a model, for every launcher that uses `TOKENBURNER_SLOTS`.
   For the others, the app shows the number it finds in the script.
-- **Your first launcher, written for you.** Choose a model that is on your computer, and the app writes the script for llama.cpp or vLLM.
-  For other engines a running model looks in the engine's guide. You see the script before it is saved.
-- **Errors in plain words.** If a launcher that the app wrote fails, its terminal stays open and names the likely cause, like a port in use,
-  too little memory or a model that the engine cannot read.
+- **Create launcher** *(coming soon)*. The button is switched off while we work on a guided setup. Launchers that the app wrote before keep working.
 - **Sorted for you.** Import a launcher on an engine's page. If the script starts another engine in your list, the app
   tells you and puts it there instead.
 
@@ -216,11 +212,7 @@ launcher, choose **Set up engine**, and you are done. If not, the engine can sti
 1. Choose **Add engine…**, then **On this computer**. Give the engine a name and its folder, and if you like its GitHub address
    and a logo. No engine yet? Choose **From GitHub**, and the app downloads and builds one for you.
    No logo at hand? Pick one of the eight icons that come with the app.
-2. On the engine's page, choose **Create launcher…** and pick a model. The app looks for models in `~/models`, `~/Downloads` and the
-   folders of Hugging Face, llama.cpp and LM Studio; any other file can be chosen too. **Create and start** saves the script and runs it.
-   If the engine then ends with an error, its terminal stays open and names the likely cause.
-
-Have a launcher already? Choose **Import launcher…** instead. It is a Bash script that starts one engine with one model:
+2. On the engine's page, choose **Import launcher…** and pick your launcher. It is a Bash script that starts one engine with one model:
 
 ```bash
 #!/usr/bin/env bash

@@ -831,6 +831,17 @@ def button(text, callback, classes=""):
     return style(widget, classes)
 
 
+def coming_soon(widget):
+    """A button that is not ready to be used yet, with a note below it. It stays in line with the buttons beside it."""
+    widget.set_sensitive(False)
+    area = box(True, 2)
+    area.set_valign(Gtk.Align.CENTER)
+    for item in label("", "commit"), widget, label("Coming soon", "commit"):
+        item.set_halign(Gtk.Align.CENTER)
+        area.append(item)
+    return area
+
+
 def clear(widget):
     while child := widget.get_first_child():
         widget.remove(child)
@@ -1929,7 +1940,7 @@ class EngineApp(Gtk.Application):
                 elif not IMPORTS:  # one may run, but only those of imported launchers are noticed
                     title, text = "No engine detected by Tokenburner", (
                         "An engine is already running? Enter its IP:port to use it for AI assistance.\n"
-                        "To manage engines yourself, add one and create or import its launcher.")
+                        "To manage engines yourself, add one and import its launcher.")
                 info.append(label(title, "strong"))
                 text = label(text, "subtle")
                 text.set_wrap(True)
@@ -2196,7 +2207,7 @@ class EngineApp(Gtk.Application):
         if not groups:
             self.head.append(label("No engines yet", "heading"))
             start = box(True, 12, 14)
-            start.append(label("Add an engine first. It gets a page of its own, where you create or import its launchers:\n"
+            start.append(label("Add an engine first. It gets a page of its own, where you import its launchers:\n"
                                "the Bash scripts that each start it with one model.", "subtle"))
             first = button("Add engine…", self.add_engine, "go")
             first.set_halign(Gtk.Align.START)
@@ -2223,16 +2234,16 @@ class EngineApp(Gtk.Application):
             back.set_tooltip_text("Put back the code and the program from before the last update")
             self.head.append(back)
         if self.selected in CATEGORIES:
-            self.head.append(button("Create launcher…", lambda n=self.selected: self.create_launcher(n)))
+            self.head.append(coming_soon(button("Create launcher…", lambda n=self.selected: self.create_launcher(n))))
             self.head.append(button("Import launcher…", lambda n=self.selected: self.import_launcher(n)))
         if not chosen:
             self.head.append(self.trash(ids, self.selected, self.selected))
         if not ids:
             empty = box(True, 12, 14)
             empty.append(label(f"No launchers yet. A launcher is a small script that starts {self.selected} with one model.\n"
-                               "Choose a model and let the app write it, or import a script that you have.", "subtle"))
+                               "Import a script that you have.", "subtle"))
             if self.selected in CATEGORIES:
-                first = button("Create launcher…", lambda n=self.selected: self.create_launcher(n), "go")
+                first = button("Import launcher…", lambda n=self.selected: self.import_launcher(n), "go")
                 first.set_halign(Gtk.Align.START)
                 empty.append(first)
             self.rows.append(empty)
