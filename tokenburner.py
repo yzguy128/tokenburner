@@ -1173,21 +1173,21 @@ class EngineApp(Gtk.Application):
         if key not in IMPORTS:
             return "Off", False
         if not available(key):
-            return "Idle Protection · script missing", False
+            return "Script missing", False
         if key in self.running:
-            return "Idle Protection · running", True
+            return "Running", True
         if not self.running:
-            return f"Idle Protection · if {minutes} min idle", True
+            return f"Back after {minutes} min idle", True
         entries = [(name, item.pid) for name, item in self.running.items()]
         watches = [self.watches.get(entry) for entry in entries]
         if any(entry in self.stay for entry in entries):
-            return "Idle Protection · paused by Stay", False
+            return "Paused by Stay", False
         if any(watch and not watch.page and watch.tries > 3 for watch in watches):
-            return "Idle Protection · no chat info", False
+            return "No chat info", False
         if any(watch and watch.load and watch.load.busy + watch.load.waiting for watch in watches):
-            return "Idle Protection · chat running", True
+            return "Waiting · chat running", True
         left = minutes * 60 - min(watch.idle() if watch else 0 for watch in watches)
-        return f"Idle Protection · back in {max(1, round(left / 60))} min", True
+        return f"Back in {max(1, round(left / 60))} min", True
 
     def show_fallback(self):
         key, minutes = self.fallback
