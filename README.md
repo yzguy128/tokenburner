@@ -11,7 +11,20 @@ For Linux, with AMD and NVIDIA cards.</p>
 
 <p align="center"><sub>The pictures show example engines and models.</sub></p>
 
-## ✨ New in 1.5
+## ✨ New in 1.6
+
+| | |
+|---|---|
+| 👋 **Getting started** | A welcome page takes you to your first engine: connect to one that is running already, or add one yourself. |
+| 🔎 **Set up from a running engine** | Enter its address, like `127.0.0.1:8080`. If the app can tell which folder and launcher it came from, one click adds both. |
+| 🤝 **AI help before your first launcher** | A connected engine can read build guides and new commits for you, also when the app did not start it. |
+| 🛡️ **Idle Protection** | The new name of the default model, with an icon of its own. Your setting stays. |
+
+### 👋 From a running engine to your first launcher
+
+<p align="center"><img src="docs/getting-started.png" alt="The welcome page: connected to a running llama.cpp, with its folder, launcher and model found, and a button to set it up" width="640"></p>
+
+### New in 1.5
 
 | | |
 |---|---|
@@ -19,7 +32,7 @@ For Linux, with AMD and NVIDIA cards.</p>
 | 💡 **Errors in plain words** | If a launcher the app wrote fails, its terminal stays open and names the likely cause. |
 | 🔨 **Build commands found for you** | The app recognizes how you built an engine. If it can't, your running model looks in the guide, and the app fits in your own build folder. |
 | 🎛️ **Every graphics card** | Memory bars for 4, 6, 8 or more cards, in a window of the same size. |
-| 📁 **Folder icons** | Open an engine's folder from the sidebar or its page, for example to be sure before you delete it yourself. |
+| 📁 **Folder icons** | Open an engine's folder from its page, for example to be sure before you delete it yourself. |
 
 ### New in 1.4
 
@@ -44,7 +57,7 @@ Tokenburner stops the running engine, waits until the graphics memory is free, a
 
 ### 🏠 Your everyday model comes back by itself
 
-Pick a default model and a time. When another model has had no chat for that long, the app returns to yours. **Stay** keeps the other one on.
+Turn on **Idle Protection** and pick a model and a time. When another model has had no chat for that long, the app returns to yours. **Stay** keeps the other one on.
 
 <p align="center"><img src="docs/return.png" alt="The running engine's card counts down: returns to Qwen4 35B in 18 min, with a Stay button" width="620"></p>
 
@@ -58,14 +71,21 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 
 ## All features
 
+### 👋 Get started
+
+- **A welcome page.** It is there until you have your first engine or launcher, and offers the two ways to begin.
+- **Connect to a running engine.** Enter its IP address and port. It can then help with builds and updates; the app does not start or stop it.
+- **One-click setup.** For an engine on this computer the app looks which folder and launcher it was started from. It shows you what it found,
+  and adds both only after you agree. The number of slots it runs with is taken over too. The launcher is not changed and the engine keeps running.
+
 ### 🚀 Run
 
 - **One list for all your models.** The app reads the model, quant, drafter, GPU layout and port from each
   launcher script, without running it.
 - **Favorites.** Click the star next to a model. Your favorites of all engines get a page of their own, which opens first,
   so the model you use most is one click away.
-- **Default model.** Choose the model you use every day. When another one is running and nobody uses it for 30 minutes, or the time you set,
-  the app starts your default model again. **Stay** keeps the other one on. The card in the
+- **Idle Protection.** Choose the model you use every day. When another one is running and nobody uses it for 30 minutes, or the time you set,
+  the app stops it and starts yours again. **Stay** keeps the other one on. The card in the
   sidebar shows what it does right now. It is off until you turn it on.
 - **Start, stop and switch.** Switch stops the running engine, waits until it is gone, and starts the next one.
 - **Any port.** The app follows the engines it started on whatever port they use, and finds them again
@@ -84,7 +104,7 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 - **The running engine at a glance.** Its card shows the graphics cards, slots, port and the context length it was started with.
 - **GPU layout at a glance.** Red cards for AMD, green for NVIDIA; `||` means tensor parallel and `+` means layer split.
 - **Live memory.** System RAM, and the memory of every graphics card, also with 4, 6, 8 or more.
-- **Folder icons.** A click opens the folder an engine is in.
+- **Folder icon.** A click on an engine's page opens the folder it is in.
 - **Labels.** A broken chain marks models labelled as uncensored, a magnifying glass with a cut chain those labelled as abliterated.
 - **Web pages when there are any.** Open appears once the engine's port serves a web page. Name a monitor page for an engine,
   such as `/metrics` or a Grafana address, and a Monitor button appears next to the running engine when that page answers.
@@ -190,6 +210,9 @@ Set `TOKENBURNER_NO_RELEASE_CHECK=1` to turn the check off.
 
 ## First steps
 
+**Is an engine running already?** Enter its address on the welcome page, like `127.0.0.1:8080`, and choose **Connect**. If the app finds its folder and
+launcher, choose **Set up engine**, and you are done. If not, the engine can still help you, and you add it by hand:
+
 1. Choose **Add engine…**, then **On this computer**. Give the engine a name and its folder, and if you like its GitHub address
    and a logo. No engine yet? Choose **From GitHub**, and the app downloads and builds one for you.
    No logo at hand? Pick one of the eight icons that come with the app.
@@ -230,6 +253,9 @@ More slots need more graphics memory or leave less context for each chat, depend
 
 ## Good to know
 
+- **Set up engine** appears only when the app is sure. The engine must run on this computer, from a Bash script that is still open and lies in the engine's own folder.
+  A script that starts the engine with `exec` is replaced by it, so it cannot be found. In these cases choose **Add engine…** and import the launcher.
+- A connected engine is forgotten when you close the app, and is not used any more once you have a launcher.
 - The app can update engines that are git clones. For any other install it only lists the commits, counting from the day
   you add the address.
 - **Pull and rebuild** runs the build command shown in the window. The app suggests one for engines that you built there with CMake
@@ -242,8 +268,8 @@ More slots need more graphics memory or leave less context for each chat, depend
   Use **Copy instructions** to hand the job to a coding assistant instead.
 - Copies of launchers and programs from before an update are in `~/.local/share/tokenburner/backups`.
 - Docker: use `docker run` without `-d`. A detached container belongs to the Docker service, so the app cannot follow or stop it.
-- The return to the default model works while the app is open. It needs an engine that tells how many chats it answers: Pyroclast (`/stats`),
-  llama.cpp (`/slots`, on unless you use `--no-slots`) or vLLM (`/metrics`). Other engines are left alone. If the default model fails to start,
+- Idle Protection works while the app is open. It needs an engine that tells how many chats it answers: Pyroclast (`/stats`),
+  llama.cpp (`/slots`, on unless you use `--no-slots`) or vLLM (`/metrics`). Other engines are left alone. If your model fails to start,
   the app does not try again.
 - The processor draws the window, which saves memory. Set `GSK_RENDERER=ngl` to use the graphics card instead.
 - Engines started with `sudo` belong to another user and are not followed.

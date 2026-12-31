@@ -193,6 +193,24 @@ class ChatTests(unittest.TestCase):
             self.assertEqual(chat.ask(["hello"], seen.append), "Pull only")
         self.assertEqual((seen[1], seen[-1], self.asked[0]["model"]), ("", "Pull only", "qwen"))
 
+    def test_manual_endpoint_is_checked_and_used(self):
+        local = self.serve(lambda h: self.say(h, {"content": "manual"}))
+        chat = er.Chat(f"127.0.0.1:{local.port}")
+        self.assertEqual(chat.check(), ("qwen",))
+        self.assertEqual(chat.ask(["hello"], lambda _: None), "manual")
+        self.assertEqual(chat.host, "127.0.0.1")
+
+    def test_endpoint_parsing(self):
+        for text, expected in ((" localhost:8080 ", er.Endpoint("localhost", 8080)),
+                               ("127.0.0.1:1", er.Endpoint("127.0.0.1", 1)),
+                               ("[::1]:65535", er.Endpoint("::1", 65535))):
+            self.assertEqual(er.parse_endpoint(text), expected)
+        self.assertEqual(str(er.Endpoint("::1", 8080)), "[::1]:8080")
+        for text in ("", "localhost", "localhost:0", "localhost:65536", "localhost:http",
+                     "http://localhost:8080", "localhost:8080/path", "local host:8080", "::1:8080"):
+            with self.assertRaises(ValueError, msg=text):
+                er.parse_endpoint(text)
+
     def test_shorter_question_when_the_first_is_too_long(self):
         chat = self.serve(lambda h: h.send_error(400) if len(self.asked) == 1 else self.say(h, {"content": "ok"}))
         self.assertEqual(chat.ask(["long", "short"], lambda _: None), "ok")

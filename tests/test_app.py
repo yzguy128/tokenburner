@@ -68,6 +68,111 @@ class AppTests(unittest.TestCase):
         app.NAMES_FILE.write_text("[broken")
         self.assertEqual(app.load_names(), {})
 
+    def test_manual_engine_profile_and_connection_state(self):
+        endpoint = app.engine_review.Endpoint("127.0.0.1", 8080)
+        self.assertEqual(app.profile(endpoint), ("Manual engine", "127.0.0.1:8080"))
+        panel = SimpleNamespace(manual=None, manual_draft="", manual_error="", manual_checking=True, refresh=Mock())
+        self.assertFalse(app.EngineApp.manual_done(panel, endpoint))
+        self.assertEqual((panel.manual, panel.manual_draft, panel.manual_error, panel.manual_checking),
+                         (endpoint, "127.0.0.1:8080", "", False))
+        panel.refresh.assert_called_once_with(force=True)
+        app.EngineApp.manual_done(panel, endpoint, "", None, ("model",), 4)
+        self.assertEqual(panel.manual_slots, 4)
+        app.EngineApp.disconnect_manual(panel)
+        self.assertEqual((panel.manual, panel.manual_draft, panel.manual_error), (None, "", ""))
+        self.assertEqual(panel.manual_slots, 0)
+
+    def test_first_use_welcome_has_three_cards(self):
+        panel = SimpleNamespace(manual=None, manual_draft="", manual_error="", manual_checking=False,
+                                add_engine=Mock(), disconnect_manual=Mock(), connect_manual=Mock())
+        panel.manual_form = lambda: app.EngineApp.manual_form(panel)
+        labels, buttons = [], []
+
+        def walk(item):
+            if isinstance(item, app.Gtk.Label):
+                labels.append(item.get_text())
+            if isinstance(item, app.Gtk.Button):
+                buttons.append(item.get_label())
+            child = item.get_first_child()
+            while child:
+                walk(child)
+                child = child.get_next_sibling()
+
+        widget = app.EngineApp.welcome(panel)
+        cards = []
+        child = widget.get_first_child()
+        while child:
+            cards.append(child)
+            child = child.get_next_sibling()
+        self.assertEqual(len(cards), 3)
+        walk(widget)
+        self.assertIn(f"Welcome to {app.APP_NAME}", labels)
+        self.assertIn("Tokenburner is a local AI-assisted app to help you try new engines and manage engine/model launchers.", labels)
+        self.assertIn("Connect to an already running local engine", labels)
+        self.assertIn("Add an engine manually", labels)
+        self.assertIn("Or, if you prefer, manually add your engine's folder location on disk", labels)
+        self.assertEqual(buttons, ["Connect", "Add engine…"])
+
+        panel.manual = app.engine_review.Endpoint("127.0.0.1", 7878)
+        labels.clear()
+        buttons.clear()
+        walk(app.EngineApp.welcome(panel))
+        self.assertIn("Manual engine connected", labels)
+        self.assertIn("Disconnect", buttons)
+        self.assertIn("Add engine…", buttons)
+
+    def test_detected_engine_setup_asks_before_writing(self):
+        found = SimpleNamespace(name="Pyroclast", folder="/engine", launcher="/engine/run.sh",
+                                models=(), ready=True)
+        panel = SimpleNamespace(discovery=found, ask=Mock(), save_detected=Mock())
+        app.EngineApp.setup_detected(panel)
+        panel.ask.assert_called_once()
+        panel.ask.call_args.args[3]()
+        panel.save_detected.assert_called_once_with(found)
+
+    def test_detected_engine_setup_saves_category_and_launcher(self):
+        engine = self.root / "Pyroclast_TP_rows"
+        engine.mkdir()
+        launcher = engine / "nemo-tp.sh"
+        launcher.write_text('pyroclast serve --port 7878 --slots "${TOKENBURNER_SLOTS:-1}"\n')
+        found = SimpleNamespace(name="Pyroclast", folder=str(engine), launcher=str(launcher),
+                                models=("model",), ready=True)
+        panel = SimpleNamespace(discovery=found, selected=None, refresh=Mock(), status=Mock(),
+                                manual_slots=4, slots={}, running={})
+        panel.choose_slots = lambda key, n: app.EngineApp.choose_slots(panel, key, n)
+        app.EngineApp.save_detected(panel, found)
+        self.assertEqual(app.IMPORTS, {str(launcher)})
+        self.assertEqual(app.CATEGORIES["Pyroclast"]["match"], [str(engine)])
+        self.assertEqual(app.ASSIGNED[str(launcher)], "Pyroclast")
+        self.assertEqual(panel.selected, "Pyroclast")
+        self.assertIsNone(panel.discovery)
+        self.assertEqual(panel.slots[str(launcher)], 4)
+        self.assertEqual(app.load_slots(), {str(launcher): 4})
+        panel.refresh.assert_called_once_with(force=True)
+
+    def test_detected_slots_preserve_an_explicit_choice(self):
+        engine = self.root / "Pyroclast_TP_rows"
+        engine.mkdir()
+        launcher = engine / "nemo-tp.sh"
+        launcher.write_text('pyroclast serve --slots "${TOKENBURNER_SLOTS:-1}"\n')
+        found = SimpleNamespace(name="Pyroclast", folder=str(engine), launcher=str(launcher),
+                                models=(), ready=True)
+        panel = SimpleNamespace(discovery=found, selected=None, refresh=Mock(), status=Mock(),
+                                manual_slots=4, slots={str(launcher): 3}, running={})
+        app.write_json(app.SLOTS_FILE, panel.slots)
+        app.EngineApp.save_detected(panel, found)
+        self.assertEqual(panel.slots[str(launcher)], 3)
+        self.assertEqual(app.load_slots(), {str(launcher): 3})
+
+    def test_slots_slider_shows_the_detected_choice(self):
+        key = self.launcher('srv --parallel "${TOKENBURNER_SLOTS:-1}"')
+        panel = SimpleNamespace(slots={key: 4})
+        side = app.EngineApp.slots_slider(panel, key)
+        slider = side.get_first_child()
+        self.assertIsInstance(slider, app.Gtk.Scale)
+        self.assertEqual(slider.get_value(), 4)
+        self.assertEqual(side.get_last_child().get_text(), "4 slots")
+
     def test_favorites(self):
         keys = [self.launcher(f"vllm serve org/{name}-7B-AWQ", f"{name}.sh") for name in ("Foo", "Bar", "Baz")]
         app.save_engine(None, "vLLM", "", None)
@@ -247,18 +352,18 @@ class AppTests(unittest.TestCase):
         def state():
             return app.EngineApp.fallback_state(panel)
         watch.load = Load(1, 0, 0, "")
-        self.assertEqual(state(), ("Default · back in 20 min", True))
+        self.assertEqual(state(), ("Idle Protection · back in 20 min", True))
         watch.load = Load(1, 1, 0, "")
-        self.assertEqual(state(), ("Default · chat running", True))
+        self.assertEqual(state(), ("Idle Protection · chat running", True))
         panel.stay.add((now, 9))
-        self.assertEqual(state(), ("Default · paused by Stay", False))
+        self.assertEqual(state(), ("Idle Protection · paused by Stay", False))
         panel.stay.clear()
         watch.page, watch.load, watch.tries = None, None, 4
-        self.assertEqual(state(), ("Default · no chat info", False))
+        self.assertEqual(state(), ("Idle Protection · no chat info", False))
         panel.running = {default: Running(default, 10, 8001, (10,))}
-        self.assertEqual(state(), ("Default · running", True))
+        self.assertEqual(state(), ("Idle Protection · running", True))
         panel.running = {}
-        self.assertEqual(state(), ("Default · if 30 min idle", True))
+        self.assertEqual(state(), ("Idle Protection · if 30 min idle", True))
         Path(default).unlink()
         self.assertFalse(state()[1])
         panel.fallback = "", 30

@@ -32,6 +32,7 @@ import engine_page
 import engine_process
 import engine_review
 import engine_update
+import engine_discover
 from engine_detect import detect_engine, match_path
 from engine_gpu import launcher_layout
 from engine_model import built_programs, describe_model, freed_model, launcher_files, launcher_slots, program_folder, scripts_of
@@ -360,6 +361,8 @@ def guessed_profile(key):
 
 
 def profile(key):
+    if isinstance(key, engine_review.Endpoint):
+        return "Manual engine", str(key)
     title, details = guessed_profile(key)
     return (NAMES[key], f"{title}  ·  {details}") if key in NAMES else (title, details)
 
@@ -648,6 +651,7 @@ headerbar {background:#202122; color:#edf0f1; border-bottom:1px solid #292e30;}
 .eyebrow {font-size:12px; font-weight:bold; letter-spacing:1px; color:#acb5b9; margin:0 8px 6px;}
 .heading {font-size:26px; font-weight:800; letter-spacing:-0.6px;}
 .strong {font-weight:bold; font-size:15px;}
+.choice-title {font-size:18px; font-weight:700; letter-spacing:-0.2px;}
 .subtle {color:#a3aeb3; font-size:13px;}
 .accent {color:#ff995e;}
 .good {color:#5fd38a;}
@@ -679,14 +683,13 @@ headerbar {background:#202122; color:#edf0f1; border-bottom:1px solid #292e30;}
 .panel button.star:hover {background:#30383b; color:#edf0f1;}
 .panel button.starred, .panel button.starred:hover {color:#ff995e;}
 .panel button.release {color:#ff995e; border-color:#74452b;}
-image.folder {color:#7f8a8f;}
-image.folder:hover {color:#ff995e;}
 .commit {font-family:monospace; font-size:10.5px; font-weight:normal; color:#7f8a8f;}
 .panel scale.slots {padding:4px 6px;}
 .panel scale.slots trough {background:#303738; border:none; min-height:5px; border-radius:3px;}
 .panel scale.slots highlight {background:#ff8745; border:none; margin:0; min-width:5px; min-height:5px; border-radius:3px;}
 .panel scale.slots slider {background:#edf0f1; border:none; box-shadow:none; min-width:13px; min-height:13px; margin:-4px; border-radius:7px;}
 .surface {background:#0d1213; border:1px solid #252c2e; border-radius:7px;}
+.welcome-card {padding:18px;}
 .suggestion {background:#1a120d; border:1px solid #a35a31; border-radius:7px; padding:14px;}
 .suggestion .command {font-family:monospace; font-size:13px; background:#080c0d; border-radius:4px; padding:10px;}
 .live {background:#101415; border-left:3px solid #ff8745;}
@@ -840,6 +843,11 @@ class EngineApp(Gtk.Application):
         self.pending = ("", 0)  # launcher that was just started, until when it is waited for
         self.running = {}  # launcher -> engine_process.Running
         self.served = set()  # launchers seen with an open port since they were started
+        self.manual = None  # Endpoint for AI assistance, when no launcher is imported
+        self.manual_draft, self.manual_error, self.manual_checking = "", "", False
+        self.discovery = None  # local engine evidence offered for a confirmed first setup
+        self.manual_models = ()
+        self.manual_slots = 0  # live slots reported by the manually connected endpoint
         self.selected = None
         self.state = None
         self.slots = load_slots()
@@ -885,10 +893,6 @@ class EngineApp(Gtk.Application):
         self.engines_title = label("LOCAL ENGINES", "eyebrow")
         side.append(self.engines_title)
         self.nav = box(True, 4)
-        self.signs = {}  # folder icon in the sidebar -> the folder it opens
-        click = Gtk.GestureClick(propagation_phase=Gtk.PropagationPhase.CAPTURE)
-        click.connect("pressed", self.sign_pressed)
-        self.nav.add_controller(click)
         engines = Gtk.ScrolledWindow(vexpand=True, min_content_height=120)
         engines.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         engines.set_child(self.nav)
@@ -899,12 +903,12 @@ class EngineApp(Gtk.Application):
         side.append(button("Add engine…", self.add_engine))
         self.default = button("", self.choose_fallback, "nav default")
         line = box(gap=10)
-        sign = Gtk.Image.new_from_icon_name("go-home-symbolic")
+        sign = Gtk.Image.new_from_file(str(APP_DIR / "icons/idle-protection.svg"))
         sign.set_pixel_size(16)
         line.append(sign)
         names = box(True, 1)
         names.set_hexpand(True)
-        self.default_name, self.default_state = label("Default model…"), label("", "commit")
+        self.default_name, self.default_state = label("Idle Protection…"), label("", "commit")
         for text in self.default_name, self.default_state:
             text.set_ellipsize(3)
             text.set_max_width_chars(12)  # it fills the sidebar, but does not widen it
@@ -1113,8 +1117,8 @@ class EngineApp(Gtk.Application):
         self.refresh(force=True)
 
     def choose_fallback(self):
-        """The window for the default model."""
-        dialog, content, error = self.form("Default model", "Save")
+        """The window for idle protection."""
+        dialog, content, error = self.form("Idle Protection", "Save")
         about = label("When another model is running and nobody uses it for a while, the app stops it and starts this one again. "
                       f"It works while {APP_NAME} is open, and with engines that tell when they are idle: Pyroclast, llama.cpp and vLLM.", "subtle")
         about.set_wrap(True)
@@ -1122,16 +1126,16 @@ class EngineApp(Gtk.Application):
         content.append(about)
         keys = by_favorite(IMPORTS)
         if not keys:
-            self.status.set_text("Import a launcher first, then choose it as the default model.")
+            self.status.set_text("Import a launcher first, then choose an engine for idle protection.")
             dialog.destroy()
             return
         first = box(gap=10)
-        first.append(label("Return to the default model", expand=True))
+        first.append(label("Enable idle protection", expand=True))
         switch = Gtk.Switch(active=self.fallback[0] in keys, valign=Gtk.Align.CENTER)
-        switch.update_property([Gtk.AccessibleProperty.LABEL], ["Return to the default model"])
+        switch.update_property([Gtk.AccessibleProperty.LABEL], ["Enable idle protection"])
         first.append(switch)
         content.append(first)
-        picker = model_picker(keys, "Default model")
+        picker = model_picker(keys, "Idle Protection")
         likely = [self.fallback[0], *favorites(), *self.running]  # a first proposal; nothing is on before Save
         picker.set_selected(next(keys.index(key) for key in (*likely, *keys) if key in keys))
         content.append(picker)
@@ -1169,27 +1173,27 @@ class EngineApp(Gtk.Application):
         if key not in IMPORTS:
             return "Off", False
         if not available(key):
-            return "Default · script missing", False
+            return "Idle Protection · script missing", False
         if key in self.running:
-            return "Default · running", True
+            return "Idle Protection · running", True
         if not self.running:
-            return f"Default · if {minutes} min idle", True
+            return f"Idle Protection · if {minutes} min idle", True
         entries = [(name, item.pid) for name, item in self.running.items()]
         watches = [self.watches.get(entry) for entry in entries]
         if any(entry in self.stay for entry in entries):
-            return "Default · paused by Stay", False
+            return "Idle Protection · paused by Stay", False
         if any(watch and not watch.page and watch.tries > 3 for watch in watches):
-            return "Default · no chat info", False
+            return "Idle Protection · no chat info", False
         if any(watch and watch.load and watch.load.busy + watch.load.waiting for watch in watches):
-            return "Default · chat running", True
+            return "Idle Protection · chat running", True
         left = minutes * 60 - min(watch.idle() if watch else 0 for watch in watches)
-        return f"Default · back in {max(1, round(left / 60))} min", True
+        return f"Idle Protection · back in {max(1, round(left / 60))} min", True
 
     def show_fallback(self):
         key, minutes = self.fallback
         on = key in IMPORTS
         state, live = self.fallback_state()
-        self.default_name.set_text(profile(key)[0] if on else "Default model…")
+        self.default_name.set_text(profile(key)[0] if on else "Idle Protection…")
         self.default_state.set_text(state)
         (self.default.add_css_class if live else self.default.remove_css_class)("live")
         self.default.set_tooltip_text(f"Returns to {describe(key)} after {minutes} minutes without a chat" if on else
@@ -1537,7 +1541,8 @@ class EngineApp(Gtk.Application):
                 return
             name, port = profile(servers[0][0])[0], servers[0][1]
             chats.append(chat := engine_review.Chat(port))
-            who.set_text(f"{name} on port {port} is reading the update…")
+            where = f"at {port}" if isinstance(port, engine_review.Endpoint) else f"on port {port}"
+            who.set_text(f"{name} {where} is reading the update…")
             scroll.set_min_content_height(low)
             scroll.set_visible(True)
 
@@ -1722,6 +1727,155 @@ class EngineApp(Gtk.Application):
         self.read = time.monotonic(), files, [stamp(file) for file in files], (ports, layouts)
         return ports, layouts
 
+    def manual_form(self):
+        """The first-use way to offer an engine that Tokenburner did not start."""
+        row = box(gap=8)
+        row.set_hexpand(True)
+        entry = Gtk.Entry(text=self.manual_draft, placeholder_text="127.0.0.1:8080", hexpand=True)
+        entry.update_property([Gtk.AccessibleProperty.LABEL], ["Engine IP:port"])
+        entry.set_tooltip_text("OpenAI-compatible engine address. Tokenburner uses it for AI assistance only.")
+        entry.set_sensitive(not self.manual_checking)
+        entry.connect("changed", lambda item: setattr(self, "manual_draft", item.get_text()))
+        entry.connect("activate", lambda _: self.connect_manual(entry))
+        row.append(entry)
+        use = button("Checking…" if self.manual_checking else "Connect", lambda: self.connect_manual(entry), "go")
+        use.set_sensitive(not self.manual_checking)
+        use.set_tooltip_text("Check the engine and use it for AI assistance")
+        row.append(use)
+        area = box(True, 4)
+        area.append(row)
+        if self.manual_error:
+            error = label(self.manual_error, "accent")
+            error.set_wrap(True)
+            area.append(error)
+        return area
+
+    def welcome(self):
+        """The first-use cards: welcome, connect to an engine, or add one manually."""
+        area = box(True, 14, 20)
+        area.set_hexpand(True)
+
+        def icon(name):
+            image = Gtk.Image.new_from_icon_name(name)
+            image.set_pixel_size(24)
+            image.set_halign(Gtk.Align.START)
+            return style(image, "accent")
+
+        def note(text):
+            item = label(text, "subtle")
+            item.set_wrap(True)
+            item.set_wrap_mode(2)
+            item.set_max_width_chars(74)
+            return item
+
+        def card(title, icon_name=None, heading=False):
+            item = box(True, 10, classes="surface welcome-card")
+            item.set_hexpand(True)
+            title_widget = label(title, "heading" if heading else "choice-title")
+            if icon_name:
+                row = box(gap=8)
+                row.set_valign(Gtk.Align.CENTER)
+                row.append(icon(icon_name))
+                row.append(title_widget)
+                item.append(row)
+            else:
+                item.append(title_widget)
+            return item
+
+        introduction = card(f"Welcome to {APP_NAME}", heading=True)
+        introduction.append(note(
+            "Tokenburner is a local AI-assisted app to help you try new engines and manage engine/model launchers."))
+        area.append(introduction)
+
+        running = card("Connect to an already running local engine", "utilities-terminal-symbolic")
+        if self.manual:
+            running.append(label("Manual engine connected", "strong"))
+            running.append(note(f"AI assistance is available at {self.manual}. "
+                                "Tokenburner will not start or stop this engine."))
+            found = getattr(self, "discovery", None)
+            setup = None
+            if found and found.ready:
+                running.append(label(f"Engine detected: {found.name}", "strong"))
+                details = f"{found.folder}\nLauncher: {found.launcher}"
+                if found.models:
+                    details += "\nModels: " + ", ".join(found.models)
+                running.append(note(details))
+                setup = button("Set up engine", lambda: self.setup_detected(), "go")
+                setup.set_halign(Gtk.Align.START)
+            else:
+                running.append(note("Tokenburner could not identify a unique local launcher; "
+                                    "AI assistance is still available."))
+            actions = box(gap=8)
+            if setup:
+                actions.append(setup)
+            disconnect = button("Disconnect", self.disconnect_manual, "quiet")
+            disconnect.set_halign(Gtk.Align.START)
+            actions.append(disconnect)
+            running.append(actions)
+        else:
+            running.append(note("Enter its IP address and port for AI assistance. "
+                                "Tokenburner won’t start or stop this engine."))
+            running.append(self.manual_form())
+        area.append(running)
+
+        managed = card("Add an engine manually", "folder-symbolic")
+        managed.append(note("Or, if you prefer, manually add your engine's folder location on disk"))
+        add = button("Add engine…", self.add_engine, "go")
+        add.set_halign(Gtk.Align.START)
+        managed.append(add)
+        area.append(managed)
+        return area
+
+    def connect_manual(self, entry):
+        """Check an entered endpoint away from the GTK thread, then offer it to AI helpers."""
+        self.manual_draft = entry.get_text().strip()
+        try:
+            endpoint = engine_review.parse_endpoint(self.manual_draft)
+        except ValueError as exc:
+            self.manual_error = str(exc)
+            self.refresh(force=True)
+            return
+        self.manual_checking, self.manual_error = True, ""
+        self.discovery, self.manual_models = None, ()
+        self.manual_slots = 0
+        self.refresh(force=True)
+
+        def run():
+            try:
+                models = engine_review.Chat(endpoint).check()
+            except Exception as exc:
+                GLib.idle_add(self.manual_done, endpoint, str(exc) or exc.__class__.__name__)
+                return
+            try:
+                found = engine_discover.discover(endpoint.host, endpoint.port, models)
+            except Exception:
+                found = None  # setup is optional; a failed probe must not break AI assistance
+            try:
+                load, _ = engine_load.load(endpoint.port, host=endpoint.host)
+            except Exception:
+                load = None  # live slots are optional too
+            GLib.idle_add(self.manual_done, endpoint, "", found, models, load.slots if load else 0)
+        threading.Thread(target=run, daemon=True).start()
+
+    def manual_done(self, endpoint, error="", found=None, models=(), live_slots=0):
+        self.manual_checking = False
+        if error:
+            self.manual_error = f"Could not connect to {endpoint}: {error}"
+            self.discovery, self.manual_models = None, ()
+            self.manual_slots = 0
+        else:
+            self.manual, self.manual_draft, self.manual_error = endpoint, str(endpoint), ""
+            self.discovery, self.manual_models = found, tuple(models)
+            self.manual_slots = live_slots
+        self.refresh(force=True)
+        return False
+
+    def disconnect_manual(self):
+        self.manual, self.manual_draft, self.manual_error = None, "", ""
+        self.discovery, self.manual_models = None, ()
+        self.manual_slots = 0
+        self.refresh(force=True)
+
     def refresh(self, force=False):
         disk = shutil.disk_usage(MODELS if MODELS.is_dir() else Path.home())
         self.storage.set_fraction(disk.used / disk.total)
@@ -1742,7 +1896,8 @@ class EngineApp(Gtk.Application):
             if running[key].port and self.undoable.get(family(key), {}).get("test"):
                 self.test_update(key, running[key].port)
         self.served = serving
-        state = ([(key, item.pid, item.port) for key, item in running.items()], self.pending, layouts)
+        state = ([(key, item.pid, item.port) for key, item in running.items()], self.pending, layouts,
+                 self.manual, self.manual_error, self.manual_checking, self.discovery, self.manual_models)
         if not force and state == self.state:
             return True
         self.state, self.running = state, running
@@ -1755,19 +1910,32 @@ class EngineApp(Gtk.Application):
         (self.server.add_css_class if running else self.server.remove_css_class)("live")
         for key, item in running.items():
             self.server.append(self.running_row(key, item))
-        if not running:
+        first_use = not IMPORTS and not CATEGORIES and not self.builds and not running and not self.pending[0]
+        self.server.set_visible(not first_use)
+        if not running and not first_use:
             info = box(True, 4, 16)
-            title, text = "No engine running", "Start one from the list below."
-            if self.pending[0]:
-                title, text = "Starting engine…", profile(self.pending[0])[0]
-            elif not IMPORTS:  # one may run, but only those of imported launchers are noticed
-                title, text = "No running engine detected", (
-                    "Do you have one running already? Add that engine and create or import its launcher first.\n"
-                    "Then Tokenburner can help you add more engines and install future updates.")
-            info.append(label(title, "strong"))
-            text = label(text, "subtle")
-            text.set_wrap(True)
-            info.append(text)
+            if self.manual and not IMPORTS:
+                title, text = "Manual engine connected", (
+                    f"AI assistance is available at {self.manual}. Tokenburner will not start or stop this engine.")
+                info.append(label(title, "strong"))
+                text = label(text, "subtle")
+                text.set_wrap(True)
+                info.append(text)
+                info.append(button("Disconnect", self.disconnect_manual, "quiet"))
+            else:
+                title, text = "No engine running", "Start one from the list below."
+                if self.pending[0]:
+                    title, text = "Starting engine…", profile(self.pending[0])[0]
+                elif not IMPORTS:  # one may run, but only those of imported launchers are noticed
+                    title, text = "No engine detected by Tokenburner", (
+                        "An engine is already running? Enter its IP:port to use it for AI assistance.\n"
+                        "To manage engines yourself, add one and create or import its launcher.")
+                info.append(label(title, "strong"))
+                text = label(text, "subtle")
+                text.set_wrap(True)
+                info.append(text)
+                if not IMPORTS and not self.pending[0]:
+                    info.append(self.manual_form())
             self.server.append(info)
         self.render()
         return True
@@ -1806,7 +1974,7 @@ class EngineApp(Gtk.Application):
         if self.default_waits():
             stays = (key, item.pid) in self.stay
             keep = button("Allow return" if stays else "Stay", lambda: self.keep_running(key, item), "quiet small")
-            keep.set_tooltip_text("Let the default model come back when this one is idle" if stays else
+            keep.set_tooltip_text("Let the idle protection model come back when this one is idle" if stays else
                                   "Keep this model on, also when nobody uses it")
             line.append(keep)
         row.append(gpu_icons(key))
@@ -1844,7 +2012,8 @@ class EngineApp(Gtk.Application):
     def helper(self, purpose, ready=lambda key, port: None):
         """A line for a window: which running model helps there. If none runs, the user can start one right here.
 
-        ready(key, port) is called once, when a model is there. Returns the area and its text.
+        ready(key, address) is called once, when a model is there. The address is a port or a manual Endpoint.
+        Returns the area and its text.
         """
         area, text = box(True, 8), label("", "accent")
         text.set_wrap(True)
@@ -1874,16 +2043,23 @@ class EngineApp(Gtk.Application):
                 return False
             server = next(((key, item.port) for key, item in self.running.items() if item.port), None)
             loading = self.pending[0] or next(iter(self.running), "")
+            if not server and not loading and not IMPORTS and self.manual:
+                server = (self.manual, self.manual)
             line.set_visible(bool(keys) and not server and not loading)
             if server:
                 closed.append(True)
-                text.set_text(f"● {profile(server[0])[0]} is running and can help.")
+                if isinstance(server[1], engine_review.Endpoint):
+                    text.set_text(f"● Manual engine at {server[1]} is connected and can help.")
+                else:
+                    text.set_text(f"● {profile(server[0])[0]} is running and can help.")
                 ready(*server)
                 return False
             if loading:
                 text.set_text(f"{profile(loading)[0]} is loading. This can take a few minutes; its terminal shows more.")
             elif asked[0]:
                 text.set_text(problem[0] or f"{profile(asked[0])[0]} did not start. Its terminal says why.")
+            elif not IMPORTS:
+                text.set_text(f"No model is running to {purpose}. Enter its IP:port in the main window, or go on without it.")
             else:
                 text.set_text(f"No model is running to {purpose}. " + ("Start one, or go on without it." if keys else
                               "You have no launchers yet, so go on without it."))
@@ -1908,22 +2084,6 @@ class EngineApp(Gtk.Application):
             except GLib.Error as exc:
                 self.status.set_text(f"Could not open {folder}: {exc.message}")
         Gtk.FileLauncher.new(Gio.File.new_for_path(str(folder))).launch(self.window, None, opened)
-
-    def folder_sign(self, folder):
-        """A folder as small as the commit beside it, that opens the engine's folder. It sits in a button, so it cannot be one."""
-        sign = Gtk.Image.new_from_icon_name("folder-symbolic")
-        sign.set_pixel_size(11)
-        style(sign, "folder")
-        sign.set_cursor(Gdk.Cursor.new_from_name("pointer"))
-        sign.set_tooltip_text(f"Open this engine's folder in the file manager\n{folder}")
-        self.signs[sign] = folder
-        return sign
-
-    def sign_pressed(self, click, _, x, y):
-        """Open the folder if a folder sign was clicked. The sidebar asks this before the row around the sign gets the click."""
-        if folder := self.signs.get(self.nav.pick(x, y, Gtk.PickFlags.DEFAULT)):
-            click.set_state(Gtk.EventSequenceState.CLAIMED)
-            self.open_folder(folder)
 
     def folder_button(self, name, keys):
         """The icon that opens an engine's folder, or a menu if its launchers use several. None without a folder."""
@@ -1967,10 +2127,18 @@ class EngineApp(Gtk.Application):
             self.selected = next(iter(sorted(groups, key=group_order)), None)
         for area in self.top, self.nav, self.head, self.news, self.rows:
             clear(area)
-        self.signs = {}
         self.engines_title.set_text(f"LOCAL ENGINES ({len(groups)})")
         self.stars = {}
         self.chosen = None
+        first_use = not IMPORTS and not CATEGORIES and not self.builds and not self.running and not self.pending[0]
+        self.server.set_visible(not first_use)
+        self.head.set_visible(not first_use)
+        self.news.set_visible(not first_use)
+        if first_use:
+            self.rows.remove_css_class("surface")
+            self.rows.append(self.welcome())
+            return
+        self.rows.add_css_class("surface")
         if starred:
             self.top.append(self.favorites_entry(starred))
         for item in self.builds.values():
@@ -2003,7 +2171,6 @@ class EngineApp(Gtk.Application):
                 if not version:  # no git clone, so there is no commit to show
                     if len(engines) > 1:
                         place.append(label(tag, "commit"))
-                    place.append(self.folder_sign(folder))
                     continue
                 short, edited, subject, age = version
                 # The folder "Name-x" on the page Name is "x"; the full name is in the tooltip.
@@ -2011,7 +2178,6 @@ class EngineApp(Gtk.Application):
                 note = label(f"{brief} {short}{edited}" if len(engines) > 1 else short + edited, "commit")
                 note.set_ellipsize(2)
                 place.append(note)
-                place.append(self.folder_sign(folder))
                 tips.append(f"{tag}: {short}, {age}{', with local edits' if edited else ''}\n{subject}")
             if tips:
                 item.set_tooltip_text("\n\n".join(tips))
@@ -2041,6 +2207,12 @@ class EngineApp(Gtk.Application):
         ids = tuple(starred if chosen else groups[self.selected])
         self.head.append(star_image(35) if chosen else emblem(self.selected, 35))
         self.head.append(label("Favorites" if chosen else self.selected, "heading"))
+        if not chosen and self.selected in CATEGORIES:
+            edit = button("", lambda n=self.selected: self.edit_engine(n), "quiet icon")
+            edit.set_icon_name("document-edit-symbolic")
+            edit.set_tooltip_text("Edit engine…")
+            edit.update_property([Gtk.AccessibleProperty.LABEL], [f"Edit the engine {self.selected}"])
+            self.head.append(edit)
         if not chosen and (opens := self.folder_button(self.selected, ids)):
             self.head.append(opens)
         self.head.append(box(classes="spring"))
@@ -2053,7 +2225,6 @@ class EngineApp(Gtk.Application):
         if self.selected in CATEGORIES:
             self.head.append(button("Create launcher…", lambda n=self.selected: self.create_launcher(n)))
             self.head.append(button("Import launcher…", lambda n=self.selected: self.import_launcher(n)))
-            self.head.append(button("Edit engine…", lambda n=self.selected: self.edit_engine(n), "quiet"))
         if not chosen:
             self.head.append(self.trash(ids, self.selected, self.selected))
         if not ids:
@@ -2568,6 +2739,39 @@ class EngineApp(Gtk.Application):
         self.selected = engine
         self.refresh(force=True)
         self.status.set_text(f"Imported into {engine}: {Path(path).name}")
+
+    def setup_detected(self):
+        """Offer to turn a discovered local engine into the first managed engine."""
+        found = getattr(self, "discovery", None)
+        if not found or not found.ready or IMPORTS or CATEGORIES:
+            return
+        models = f"\nModels: {', '.join(found.models)}" if found.models else ""
+        self.ask("Set up detected engine?",
+                 f"Engine: {found.name}\nFolder: {found.folder}\nLauncher: {found.launcher}{models}\n\n"
+                 "This adds the engine and imports the existing launcher. It does not change the launcher or stop the engine.",
+                 "Set up", lambda: self.save_detected(found))
+
+    def save_detected(self, found):
+        """Persist a confirmed discovery using the normal engine and launcher files."""
+        previous = load_imports()
+        try:
+            save_imports(previous | {found.launcher})
+            saved = save_engine(None, found.name, found.folder, None, launcher=found.launcher)
+        except (OSError, ValueError) as exc:
+            try:
+                save_imports(previous)
+            except OSError:
+                pass
+            self.status.set_text(f"Could not set up engine: {exc}")
+            return
+        # The running engine can supply the initial choice; an explicit choice wins.
+        if (getattr(self, "manual_slots", 0) and takes_slots(found.launcher)
+                and found.launcher not in self.slots):
+            self.choose_slots(found.launcher, self.manual_slots)
+        self.discovery = None
+        self.selected = saved
+        self.refresh(force=True)
+        self.status.set_text(f"Added {saved} and imported {Path(found.launcher).name}.")
 
     def form(self, title, action):
         """Dialog with an error line. Returns (dialog, content, error label)."""

@@ -8,6 +8,7 @@ import re
 import shlex
 import socket
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from engine_update import UPSTREAM, git
@@ -15,6 +16,40 @@ from engine_update import UPSTREAM, git
 LIMITS = 24000, 8000  # characters of commits and changes to send; the second when the first is too much for the model
 NAMES = 40  # files listed at most
 QUIET = 900  # seconds without a word before giving up: a long text on a slow computer takes its time
+ENDPOINT_ERROR = "Enter an engine address like localhost:8080 or 127.0.0.1:8080."
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    """An OpenAI-compatible engine that was not started by Tokenburner."""
+    host: str
+    port: int
+
+    def __str__(self):
+        return f"[{self.host}]:{self.port}" if ":" in self.host else f"{self.host}:{self.port}"
+
+
+def parse_endpoint(text):
+    """Read host:port, including [IPv6]:port, without accepting a URL or path."""
+    text = text.strip()
+    if text.startswith("["):
+        match = re.fullmatch(r"\[([^\]]+)\]:(\d+)", text)
+        if not match:
+            raise ValueError(ENDPOINT_ERROR)
+        host, port = match.groups()
+    else:
+        if text.count(":") != 1:
+            raise ValueError(ENDPOINT_ERROR)
+        host, port = text.rsplit(":", 1)
+        if not port.isdecimal():
+            raise ValueError(ENDPOINT_ERROR)
+    if not host or any(c.isspace() for c in host) or set(host) & set("/?#@[]"):
+        raise ValueError(ENDPOINT_ERROR)
+    number = int(port)
+    if not 1 <= number <= 65535:
+        raise ValueError(ENDPOINT_ERROR)
+    return Endpoint(host, number)
+
 
 RULES = """Rules, so that nothing of the user's is lost:
 - The launchers listed above are the user's own files. Never delete, move, overwrite or reset them.
@@ -168,10 +203,17 @@ def ask_patiently(chat, prompts, progress, patience=600):
 
 
 class Chat:
-    """One question to the OpenAI-compatible server on a port of this computer."""
+    """One question to an OpenAI-compatible server, local or manually supplied."""
 
-    def __init__(self, port):
-        self.port, self.socket, self.cancelled = port, None, False
+    def __init__(self, port, host="localhost"):
+        if isinstance(port, Endpoint):
+            endpoint = port
+        elif isinstance(port, str):
+            endpoint = parse_endpoint(port)
+        else:
+            endpoint = Endpoint(host, port)
+        self.endpoint = endpoint
+        self.host, self.port, self.socket, self.cancelled = endpoint.host, endpoint.port, None, False
 
     def cancel(self):
         """Hang up, so the engine stops writing. From any thread."""
@@ -183,14 +225,27 @@ class Chat:
             pass
 
     def request(self, method, path, body=None):
-        # Straight to this computer: a proxy from the environment is not used and no redirect is followed.
-        link = http.client.HTTPConnection("localhost", self.port, timeout=QUIET if body else 10)
+        # A proxy from the environment is not used and no redirect is followed.
+        link = http.client.HTTPConnection(self.host, self.port, timeout=QUIET if body else 10)
         link.connect()
         self.socket = link.sock
         if self.cancelled:
             raise OSError("Cancelled.")
         link.request(method, path, json.dumps(body) if body else None, {"Content-Type": "application/json"} if body else {})
         return link.getresponse()
+
+    def check(self):
+        """Check the model list without asking the engine a question."""
+        with self.request("GET", "/v1/models") as answer:
+            if answer.status in (401, 403):
+                raise RuntimeError("The engine asks for an API key.")
+            if answer.status != 200:
+                raise RuntimeError(f"The engine refused: {answer.status}")
+            data = json.load(answer)
+        if not isinstance(data, dict) or not isinstance(data.get("data", []), list):
+            return ()
+        return tuple(item.get("id", "") for item in data.get("data", [])
+                     if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"])
 
     def model(self):
         try:

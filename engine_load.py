@@ -16,9 +16,9 @@ class Load:
     trace: str      # changes with every bit of work
 
 
-def get(port, path):
-    """The text of a page, or None. Straight to this computer: no proxy, no redirect."""
-    link = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+def get(port, path, host="127.0.0.1"):
+    """The text of a page, or None. Straight to the engine: no proxy, no redirect."""
+    link = http.client.HTTPConnection(host, port, timeout=2)
     try:
         link.request("GET", path)
         with link.getresponse() as answer:
@@ -55,11 +55,11 @@ def vllm(text):
 PAGES = (("/stats", pyroclast), ("/slots", llama), ("/metrics", vllm))
 
 
-def load(port, pages=PAGES):
+def load(port, pages=PAGES, host="127.0.0.1"):
     """(Load, the page that told it), or (None, None) if the engine does not tell."""
     for page in pages:
         try:
-            if (text := get(port, page[0])) is not None:
+            if (text := get(port, page[0], host)) is not None:
                 return page[1](text), page
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
             continue

@@ -64,7 +64,9 @@ exec ~/llama.cpp/build/bin/llama-server \
 - Read scripts you did not write before importing them, and do not start a model without asking.
   It can fill the graphics memory and disturb what is running.
 
-The engine comes first: let the user choose **Add engine…**, **On this computer**, for its name, folder, GitHub address and logo, then
+If nothing is set up yet and an engine is running, the welcome page can do it: **Connect** to its address, then **Set up engine**, if the app finds its launcher.
+
+Otherwise the engine comes first: let the user choose **Add engine…**, **On this computer**, for its name, folder, GitHub address and logo, then
 **Import launcher…** on that engine's page. To do it for them, close the app first and edit the files in `~/.config/tokenburner`, keeping what is there:
 
 `launchers.json`, absolute paths only, without `~`:
@@ -120,6 +122,7 @@ have them choose **Copy instructions** there and follow that text. In any case:
 | `engine_names.py` | Adds words that tell launchers of the same model apart |
 | `app_release.py` | The app's version, the look for a newer release, and the update to it. Raise `VERSION` before tagging a release |
 | `engine_update.py` | Looks for new commits on GitHub, updates a clone, and undoes the last update |
+| `engine_discover.py` | Finds the folder and launcher of an engine that runs already, for the first setup. Offers nothing if in doubt |
 | `engine_launch.py` | Finds models, writes a user's first launcher, and explains why one of these ended |
 | `engine_load.py` | Asks a running engine how many chats it answers, and tells how long it is idle |
 | `engine_page.py` | Finds out if a web page answers |

@@ -49,6 +49,13 @@ class LoadTests(unittest.TestCase):
             self.assertEqual(el.load(self.serve(pages)[0]), (None, None))
         self.assertEqual(el.load(1), (None, None))
 
+    def test_load_accepts_the_engine_host(self):
+        port, _ = self.serve({"/stats": json.dumps(STATS)})
+        with patch.object(el.http.client, "HTTPConnection", wraps=el.http.client.HTTPConnection) as connection:
+            found, _ = el.load(port, host="localhost")
+        self.assertEqual(found.slots, 4)
+        self.assertEqual(connection.call_args.args[0], "localhost")
+
     def test_only_the_page_that_answered_is_asked_again(self):
         port, asked = self.serve({"/slots": json.dumps(SLOTS)})
         watch = el.Watch(port)
