@@ -11,6 +11,11 @@ For Linux, with AMD and NVIDIA cards.</p>
 
 <p align="center"><sub>The pictures show example engines and models.</sub></p>
 
+## 🔧 Fixed in 2.0.1
+
+- **Switching gives graphics memory time to clear.** The next model could run out of memory while the last one was still being unloaded. Switch and Idle Protection now wait 5 seconds after the old engine is gone, so the driver can give its memory back before the next model loads.
+- **The right card picture for ROCm launchers.** `GGML_CUDA_` settings, which llama.cpp's ROCm build reads too, no longer make an AMD card show up as NVIDIA.
+
 ## ✨ New in 2.0
 
 - 🎯 **Tune.** Find the fastest settings for a model on your own graphics cards. Tokenburner tries them one at a time, measures, and keeps only what is faster.
@@ -112,7 +117,7 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 - **Idle Protection.** Choose the model you use every day. When another one is running and nobody uses it for 30 minutes, or the time you set,
   the app stops it and starts yours again. **Stay** keeps the other one on. The card in the
   sidebar shows what it does right now. It is off until you turn it on.
-- **Start, stop and switch.** Switch stops the running engine, waits until it is gone, and starts the next one.
+- **Start, stop and switch.** Switch stops the running engine, waits until it is gone and 5 seconds more for its graphics memory, and starts the next one.
 - **Any port.** The app follows the engines it started on whatever port they use, and finds them again
   after you close and reopen it.
 - **Slots.** Set 1 to 16 chats at once with a slider next to a model, for every launcher that uses `TOKENBURNER_SLOTS`.

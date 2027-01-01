@@ -47,6 +47,7 @@ APP_DIR = Path(__file__).resolve().parent
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "tokenburner"
 MODELS = Path(os.environ.get("TOKENBURNER_MODELS") or Path.home() / "models")
 POLL_SECONDS = 3
+UNLOAD_SECONDS = 5  # between two models: the driver gives graphics memory back only after the processes are gone
 READ_SECONDS = 60  # between readings of launchers and engine folders in which no change was seen
 UPDATE_SECONDS = 3600  # between looks at the engines' repositories
 RELEASE_SECONDS = 24 * 3600  # between looks for a new release of this app
@@ -614,7 +615,7 @@ def gpu_layout(key):
 
 
 CARDS_PER_ROW = 4  # in the memory meters
-GPU_MAKERS = {"nvidia": ("0x10de", r"cuda|nvidia"), "amd": ("0x1002", r"\brocm|\bhip_|\brocr_|\bhsa_")}  # PCI number, words in scripts
+GPU_MAKERS = {"nvidia": ("0x10de", r"(?<!ggml_)cuda|nvidia"), "amd": ("0x1002", r"\brocm|\bhip_|\brocr_|\bhsa_")}  # PCI number, words in scripts (llama.cpp's ROCm build reads GGML_CUDA_ settings too)
 
 
 def gpu_makers(drm=Path("/sys/class/drm")):
@@ -1181,6 +1182,7 @@ class EngineApp(Gtk.Application):
             for key, _ in known:
                 if left := engine_process.stop(key):
                     raise RuntimeError(f"{profile(key)[0]} did not stop completely (PID {', '.join(map(str, left))}). Check its terminal.")
+            time.sleep(UNLOAD_SECONDS)
             return True
 
         def done(stopped):
@@ -4418,9 +4420,11 @@ class EngineApp(Gtk.Application):
             for key in known:
                 if left := engine_process.stop(key):
                     raise RuntimeError(f"{profile(key)[0]} did not stop completely (PID {', '.join(map(str, left))}). Check its terminal.")
+            if target:
+                time.sleep(UNLOAD_SECONDS)
 
         def go():
-            self.work("Stopping engine…", stop, lambda _: self.launch(target) if target else self.status.set_text("Engine stopped."))
+            self.work(f"Stopping engine, then waiting {UNLOAD_SECONDS} seconds for its memory…" if target else "Stopping engine…", stop, lambda _: self.launch(target) if target else self.status.set_text("Engine stopped."))
         if set(known) <= set(agreed):
             go()
             return

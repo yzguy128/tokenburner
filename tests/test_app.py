@@ -345,11 +345,14 @@ class AppTests(unittest.TestCase):
         one, two = self.launcher("a", "a.sh"), self.launcher("b", "b.sh")
         panel = SimpleNamespace(tuning="", running={k: Running(k, 9, 8000, (9,)) for k in (one, two)}, launch=Mock(), status=Mock(),
                                 stopping_text=lambda keys: "", ask=lambda *args: args[-1](), work=lambda _, job, done: done(job()))
-        with patch.object(app.engine_process, "stop", return_value=[]) as stop:
+        with patch.object(app.engine_process, "stop", return_value=[]) as stop, patch.object(app.time, "sleep") as sleep:
             app.EngineApp.change(panel, None, (one,))
             self.assertEqual([c.args for c in stop.call_args_list], [(one,)])
             panel.launch.assert_not_called()
+            sleep.assert_not_called()
+            sleep.side_effect = lambda _: (self.assertEqual(stop.call_count, 3), panel.launch.assert_not_called())
             app.EngineApp.change(panel, two)
+            sleep.assert_called_once_with(app.UNLOAD_SECONDS)  # after the last stop, before the start
             self.assertEqual([c.args for c in stop.call_args_list], [(one,), (one,), (two,)])
             panel.launch.assert_called_once_with(two)
         with patch.object(app.engine_process, "stop", return_value=[77]), self.assertRaisesRegex(RuntimeError, "77"):
@@ -381,8 +384,10 @@ class AppTests(unittest.TestCase):
         return panel, default, now, watch
 
     def go_back(self, panel):
-        with patch.object(app.engine_process, "stop", return_value=[]) as stop, patch.object(app.Gtk.Window, "list_toplevels", return_value=[]):
+        with patch.object(app.engine_process, "stop", return_value=[]) as stop, patch.object(app.Gtk.Window, "list_toplevels", return_value=[]), \
+                patch.object(app.time, "sleep") as sleep:
             app.EngineApp.return_to_default(panel)
+        self.assertEqual([call.args for call in sleep.call_args_list], [(app.UNLOAD_SECONDS,)] if stop.called else [])
         return [call.args[0] for call in stop.call_args_list]
 
     def test_returns_to_the_default_model_when_idle(self):
@@ -506,6 +511,9 @@ class AppTests(unittest.TestCase):
                 ("server --device Vulkan0", ["amd"], "amd"),
                 ("server --device Vulkan0", ["nvidia"], "nvidia"),
                 ("HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0 server", ["amd"], "amd"),
+                ("export GGML_CUDA_OOM_SPARE_MB=1024\nserver", ["amd"], "amd"),
+                ("export GGML_CUDA_OOM_SPARE_MB=1024\nserver", ["nvidia"], "nvidia"),
+                ("GGML_CUDA_OOM_SPARE_MB=1024 server --device CUDA0", ["amd"], "nvidia"),
                 ("server chips.gguf", [], "")):
             self.assertEqual(app.gpu_maker(self.launcher(text, "c.sh"), makers), picture, text)
         for maker in app.GPU_MAKERS:
