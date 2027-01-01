@@ -58,7 +58,8 @@ exec ~/llama.cpp/build/bin/llama-server \
 - Look up the real paths and the engine's real options. Do not guess them.
 - Write the port, model and GPU options plainly. The app reads them from the text and never runs a script to find out.
 - To let the user choose the slots (chats at once) in the app, pass `"${TOKENBURNER_SLOTS:-1}"` to the engine's own option:
-  `--parallel` for llama.cpp, `--max-num-seqs` for vLLM.
+  `--parallel` for llama.cpp, `--max-num-seqs` for vLLM. `"${TOKENBURNER_CTX:-32768}"` does the same for the context length.
+- For vLLM, put `${TOKENBURNER_OPTIONS:-}` at the end of the line, so that **Tune** can try settings. llama.cpp needs nothing for this.
 - Do not put the engine in the background, and use `docker run` without `-d`. Otherwise Stop cannot find it.
 - Do not use `sudo` in a launcher: the app cannot follow another user's processes.
 - Read scripts you did not write before importing them, and do not start a model without asking.
@@ -67,7 +68,7 @@ exec ~/llama.cpp/build/bin/llama-server \
 If nothing is set up yet and an engine is running, the welcome page can do it: **Connect** to its address, then **Set up engine**, if the app finds its launcher.
 
 Otherwise the engine comes first: let the user choose **Add engine…**, **On this computer**, for its name, folder, GitHub address and logo, then
-**Import launcher…** on that engine's page. To do it for them, close the app first and edit the files in `~/.config/tokenburner`, keeping what is there:
+**Create launcher…** or **Import launcher…** on that engine's page. To do it for them, close the app first and edit the files in `~/.config/tokenburner`, keeping what is there:
 
 `launchers.json`, absolute paths only, without `~`:
 
@@ -124,13 +125,14 @@ have them choose **Copy instructions** there and follow that text. In any case:
 | `engine_update.py` | Looks for new commits on GitHub, updates a clone, and undoes the last update |
 | `engine_discover.py` | Finds the folder and launcher of an engine that runs already, for the first setup. Offers nothing if in doubt |
 | `engine_launch.py` | Finds models, writes a user's first launcher, and explains why one of these ended |
+| `engine_tune.py` | Finds the fastest settings for a launcher: restarts the engine with one change at a time, measures, and keeps what is faster |
 | `engine_load.py` | Asks a running engine how many chats it answers, and tells how long it is idle |
 | `engine_page.py` | Finds out if a web page answers |
 | `engine_review.py` | Asks the running model to compare an update with local changes, and asks a rebuilt engine a test question |
 
 - Never run anything a model answers. It reads commits from strangers; its text is only shown.
 - An update must keep launchers, local changes and local commits, or put everything back.
-- Never run a launcher to learn something about it.
+- Never run a launcher to learn something about it. Only **Tune** starts one on its own, after the user agreed, and it only tries settings from its fixed list.
 - Stop may only end processes that belong to the chosen launcher.
 - Removing an entry in the app must not delete the user's files.
 - Use only the Python standard library and GTK.

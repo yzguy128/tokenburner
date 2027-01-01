@@ -48,6 +48,55 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(eb.best_backend(ggml, ["amd"]), "vulkan")
             self.assertEqual(eb.best_backend(plan({"Cargo.toml": ""}), ["amd"]), "")
 
+    def test_simple_way_for_a_first_engine(self):
+        ggml = plan({"CMakeLists.txt": GGML})
+        for complete, tried, wanted in ((True, (), "hip"), (False, (), "vulkan"), (True, ["hip"], "vulkan"), (True, ["hip", "vulkan"], "cpu"),
+                                        (True, ["hip", "vulkan", "cpu"], "hip")):
+            kit = lambda plan, key, folder, complete=complete: [eb.Tool("x", complete, "hipblas")] if key == "hip" else []  # noqa: E731
+            with patch.object(eb, "rocm", return_value=Path("/opt/rocm")), patch.object(eb, "nvcc", return_value=None), patch.object(eb, "tools", kit):
+                self.assertEqual(eb.simple_backend(ggml, ["amd"], "/", tried), wanted)
+                self.assertEqual(eb.simple_backend(ggml, [], "/"), "cpu")
+                self.assertEqual(eb.simple_backend(plan({"Cargo.toml": ""}), ["amd"], "/"), "")
+
+    def test_causes_of_a_failure(self):
+        for text, kind, word in (("cc: fatal: No space left on device", "space", "disk is full"), ("c++: fatal error: Killed signal terminated program cc1plus", "memory", "memory"),
+                                 ("fatal: unable to access 'https://x': Could not resolve host: github.com", "network", "internet"),
+                                 ("bash: line 1: cmake: command not found", "tool", "cmake"), ("CMake 3.28 or higher is required.  You are running 3.22", "tool", "too old"),
+                                 ("CMake Error at /usr/share/x.cmake:230 (message):\n  Could NOT find Vulkan (missing: Vulkan_LIBRARY)", "tool", "Vulkan"),
+                                 ("-- Could NOT find OpenSSL\n\x1b[31ma.c:3: error: bad thing\x1b[0m", "", "a.c:3: error: bad thing"), ("", "", "does not know"),
+                                 ("CMake Error at /x/CMakeCUDAFindToolkit.cmake:104 (message):\n  Failed to find nvcc.\n", "tool", "CUDA"),
+                                 ("CMake Error at a.cmake:15 (message):\n  MODELS is not set: pass\n  -DMODELS=all\nCall Stack", "", "MODELS is not set: pass -DMODELS=all")):
+            with self.subTest(text):
+                found = eb.cause(text)
+                self.assertEqual(found[0], kind)
+                self.assertIn(word, found[1])
+
+    def test_engine_with_a_switch_for_the_makers_kit(self):
+        cmake = ('set(FAST_BACKEND "CUDA" CACHE STRING "x")\nset_property(CACHE FAST_BACKEND PROPERTY STRINGS CUDA HIP)\n'
+                 'if(FAST_BACKEND STREQUAL "HIP")\n  project(fast LANGUAGES CXX HIP)\nelse()\n  project(fast LANGUAGES CXX CUDA)\nendif()\n')
+        guide = ('## Build\n```sh\ncmake -S . -B build -G Ninja -DFAST_BACKEND=CUDA -DFAST_MODELS=few\ncmake -S . -B build -DFAST_BACKEND=HIP \\\n'
+                 '  -DFAST_MODELS=all -DBAD=$(rm) -DFAST_HIP_ARCHES="gfx1201;gfx1100"\ncmake --build build\n```\n')
+        fast = plan({"CMakeLists.txt": cmake, "README.md": guide})
+        self.assertEqual((fast.backends, fast.switch), (("hip", "cuda"), ("FAST_BACKEND", {"cuda": "CUDA", "hip": "HIP"})))
+        with patch.object(eb, "rocm", return_value=Path("/opt/rocm")), patch.object(eb, "amd_targets", return_value=["gfx1100"]), patch.object(eb, "nvcc", return_value=None):
+            self.assertIn("-DFAST_BACKEND=HIP -DFAST_MODELS=all -DFAST_HIP_ARCHES=gfx1100 -DCMAKE_PREFIX_PATH=/opt/rocm && ", eb.command(fast, "hip"))
+            self.assertIn("-DFAST_BACKEND=CUDA -DFAST_MODELS=few && ", eb.command(fast, "cuda"))
+            bare = plan({"CMakeLists.txt": cmake})
+            self.assertIn("-DFAST_BACKEND=HIP -DCMAKE_HIP_ARCHITECTURES=gfx1100", eb.command(bare, "hip"))
+            self.assertNotIn("GGML", eb.command(fast, "hip") + eb.command(fast, "cuda"))
+
+    def test_engine_that_does_not_fit_the_computer(self):
+        nvidia = plan({"CMakeLists.txt": "project(fast LANGUAGES CXX CUDA)"})
+        both = plan({"CMakeLists.txt": 'set(B_BACKEND "HIP" CACHE STRING "")\nset_property(CACHE B_BACKEND PROPERTY STRINGS HIP CUDA)'})
+        self.assertEqual(nvidia.backends, ("cuda",))
+        for kit, made, makers, word in ((False, nvidia, ["amd"], "only works with NVIDIA"), (False, nvidia, ["nvidia"], "needs CUDA"), (False, both, ["amd"], "needs ROCm"),
+                                        (False, both, [], "NVIDIA or AMD"), (True, both, ["amd"], ""), (False, plan({"setup.py": ""}), [], "cannot build"),
+                                        (False, plan({"CMakeLists.txt": GGML}), ["amd"], ""), (False, plan({"Cargo.toml": ""}), [], "")):
+            tools = lambda plan, key, folder, kit=kit: [eb.Tool("x", kit, key)] if key in eb.FAMILIES else []  # noqa: E731
+            with patch.object(eb, "rocm", return_value=Path("/opt/rocm") if kit else None), patch.object(eb, "nvcc", return_value=None), patch.object(eb, "tools", tools):
+                found = eb.obstacle(made, makers, "/")
+                self.assertTrue(word in found if word else not found, found)
+
     def test_missing_tools(self):
         ggml = plan({"CMakeLists.txt": "cmake_minimum_required(VERSION 3.30)\n" + GGML})
         with patch.object(eb.shutil, "which", lambda name: name in ("git", "g++", "make", "python3", "apt")), patch.object(eb, "header", return_value=False), \
@@ -149,6 +198,25 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(state, "build-failed")
         self.assertIn(str(self.folder), text)
         self.assertTrue((self.folder / "code").exists())
+
+    def test_first_engine_keeps_its_output_and_builds_again(self):
+        def run(command, first, again=""):
+            job, script = eb.begin("Fast", URL, "", self.folder, command, False, False, first, again)
+            script[script.index(URL)] = str(self.dev)
+            subprocess.run(script, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+            item = eb.load(job)
+            return item, eb.forget(job)
+        bad = "mkdir -p build && touch build/CMakeCache.txt build/old; echo 'x.c:1: fatal error: curl/curl.h: No such file or directory' >&2; false"
+        item, output = run(bad, ["hip"])
+        self.assertEqual((item["state"], item["first"], item["tried"]), ("build-failed", True, ["hip"]))
+        self.assertEqual(eb.cause(output), ("tool", "Something that the build needs is missing on this computer: curl/curl.h."))
+        self.assertEqual(list(eb.JOBS.iterdir()), [])
+        (self.folder / "mine").write_text("x")
+        self.assertEqual(run("test -f build/old", ["hip", "hip"], "same")[0]["state"], "done")
+        self.assertEqual(run("test ! -e build", ["hip", "vulkan"], "new")[0]["state"], "done")
+        self.assertTrue((self.folder / "mine").exists())
+        self.assertEqual(eb.free_folder(self.folder), self.folder.with_name("fast-2"))
+        self.assertEqual(eb.free_folder(self.root / "none"), self.root / "none")
 
     def test_closed_terminal(self):
         job, script = eb.begin("Fast", URL, "", self.folder, "sleep 30", False)

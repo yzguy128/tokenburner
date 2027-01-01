@@ -109,8 +109,8 @@ class AppTests(unittest.TestCase):
         self.assertIn(f"Welcome to {app.APP_NAME}", labels)
         self.assertIn("Tokenburner is a local AI-assisted app to help you try new engines and manage engine/model launchers.", labels)
         self.assertIn("Connect to an already running local engine", labels)
-        self.assertIn("Add an engine manually", labels)
-        self.assertIn("Or, if you prefer, manually add your engine's folder location on disk", labels)
+        self.assertIn("Add your first engine", labels)
+        self.assertIn("Add it by providing a GitHub link or tell Tokenburner where it is on disk.", labels)
         self.assertEqual(buttons, ["Connect", "Add engine…"])
 
         panel.manual = app.engine_review.Endpoint("127.0.0.1", 7878)
@@ -173,11 +173,83 @@ class AppTests(unittest.TestCase):
         self.assertEqual(slider.get_value(), 4)
         self.assertEqual(side.get_last_child().get_text(), "4 slots")
 
-    def test_coming_soon_disables_the_button_and_says_so(self):
-        create = app.button("Create launcher…", Mock())
-        area = app.coming_soon(create)
-        self.assertFalse(create.get_sensitive())
-        self.assertEqual(area.get_last_child().get_text(), "Coming soon")
+    def test_context_length_a_user_writes(self):
+        for text, tokens in (("", 0), ("32768", 32768), ("32,768", 32768), ("32k", 32768), (" 128 K ", 131072)):
+            self.assertEqual(app.context_length(text), tokens)
+        for bad in ("lots", "12", "-5000", "99999999", "1.5k5"):
+            with self.assertRaises(ValueError, msg=bad):
+                app.context_length(bad)
+
+    def test_how_a_script_takes_a_context_length(self):
+        cases = (('CTX="${MY_CTX:-4096}"\nsrv --ctx "$CTX"', ("MY_CTX", [4096])),
+                 ('if x; then C="${P_CTX:-8192}"; else C="${P_CTX:-4096}"; fi\nsrv --ctx "$C"', ("P_CTX", [4096, 8192])),
+                 ('vllm serve x ${TOKENBURNER_CTX:+--max-model-len "$TOKENBURNER_CTX"}', ("TOKENBURNER_CTX", [])),
+                 ("/x/llama-server -m a.gguf -c 8192", ("", [8192])), ("/x/llama-server -m a.gguf", ("LLAMA_ARG_CTX_SIZE", [])),
+                 ('CTX=4096\nsrv --ctx "${CTX:-1}"', ("", [4096])), ("srv --port 1", ("", [])))
+        for index, (text, found) in enumerate(cases):
+            self.assertEqual(app.context_setting(self.launcher(text, f"{index}.sh")), found, text)
+
+    def test_context_length_that_applies_now(self):
+        item = SimpleNamespace(pid=5, pids=())
+        panel = SimpleNamespace(lengths={}, running={}, contexts={}, seen={})
+        now = lambda own: app.EngineApp.current_length(panel, "a", own)  # noqa: E731
+        self.assertEqual((now([4096]), now([4096, 8192]), now([])), (4096, 0, 0))
+        with patch.object(app, "write_json"):
+            app.EngineApp.remember_length(panel, "a", 8192)
+        self.assertEqual((now([4096, 8192]), now([1024, 2048]), now([])), (8192, 0, 8192))
+        panel.running, panel.contexts = {"a": item}, {("a", 5): 4096}
+        self.assertEqual(now([4096, 8192]), 4096)
+        panel.lengths = {"a": 20000}
+        self.assertEqual(now([4096, 8192]), 20000)
+        app.EngineApp.remember_length(panel, "a", 20000)  # the user's choice, not the script's
+        self.assertEqual(panel.seen, {"a": 8192})
+
+    def test_what_a_launcher_is_given(self):
+        key = self.launcher('srv --ctx "${MY_CTX:-4096}" --parallel "${TOKENBURNER_SLOTS:-1}"')
+        entry = {"settings": {"PYROCLAST_BESIDE": "2"}, "fingerprint": app.fingerprint(key)}
+        panel = SimpleNamespace(slots={key: 3}, lengths={key: 9000}, tuned={key: entry})
+        every = app.EngineApp.environment(panel, key)
+        self.assertEqual((every["TOKENBURNER_SLOTS"], every["MY_CTX"], every["PYROCLAST_BESIDE"]), ("3", "9000", "2"))
+        self.assertNotIn("PYROCLAST_BESIDE", app.EngineApp.environment(panel, key, tuned=False))
+        self.launcher('srv --changed --ctx "${MY_CTX:-4096}"')  # what was tuned is no longer this
+        self.assertNotIn("PYROCLAST_BESIDE", app.EngineApp.environment(panel, key))
+        panel.fingerprints, panel.tuning, panel.tunings = {key: app.fingerprint(key)}, "", {}
+        self.assertEqual(app.EngineApp.tune_state(panel, key), "changed")
+        entry["fingerprint"] = app.fingerprint(key)
+        self.assertEqual(app.EngineApp.tune_state(panel, key), "tuned")
+
+    def test_nothing_starts_or_stops_while_tuning(self):
+        key = self.launcher("srv")
+        panel = SimpleNamespace(tuning=key, running={}, status=Mock(), pending=("", 0), undoable={}, work=Mock(), ask=Mock())
+        with patch.object(app.subprocess, "Popen") as start:
+            app.EngineApp.launch(panel, key)
+            app.EngineApp.change(panel, key)
+            app.EngineApp.update_engine(panel, None, None, ())
+            app.EngineApp.undo_update(panel, "x")
+        for call in start, panel.work, panel.ask:
+            call.assert_not_called()
+        self.assertEqual(panel.status.set_text.call_count, 4)
+
+    def test_stopping_is_asked_only_once(self):
+        panel = SimpleNamespace(tuning="", running={"a": 1, "b": 1}, stopping_text=Mock(return_value=""), ask=Mock(), work=Mock())
+        app.EngineApp.change(panel, self.launcher("srv"), agreed=["a", "b"])
+        panel.ask.assert_not_called()
+        panel.work.assert_called_once()
+        app.EngineApp.change(panel, self.launcher("srv"), agreed=["a"])  # b was started after the user agreed
+        panel.ask.assert_called_once()
+        panel.work.assert_called_once()
+
+    def test_guide_is_only_for_an_engine_without_launchers(self):
+        app.save_engine(None, "Fast", "", None)
+        panel = SimpleNamespace(form=Mock(side_effect=KeyError), guided="")
+        with self.assertRaises(KeyError):
+            app.EngineApp.first_launcher(panel, "Fast")
+        self.assertEqual(panel.guided, "Fast")
+        key = self.launcher("srv")
+        with patch.dict(app.ASSIGNED, {key: "Fast"}):
+            app.EngineApp.first_launcher(panel, "Fast")
+        app.EngineApp.first_launcher(panel, "Gone")
+        self.assertEqual(panel.form.call_count, 1)
 
     def test_favorites(self):
         keys = [self.launcher(f"vllm serve org/{name}-7B-AWQ", f"{name}.sh") for name in ("Foo", "Bar", "Baz")]
@@ -257,7 +329,8 @@ class AppTests(unittest.TestCase):
 
     def test_launch_marks_the_engine_and_respects_a_used_port(self):
         key = self.launcher("server --port 8123", "my engine.sh")
-        panel = SimpleNamespace(pending=("", 0), slots={}, served=set(), refresh=Mock(), status=Mock())
+        panel = SimpleNamespace(tuning="", lengths={}, tuned={}, pending=("", 0), slots={}, served=set(), refresh=Mock(), status=Mock())
+        panel.environment = lambda key: app.EngineApp.environment(panel, key)
         with patch.object(app.shutil, "which", lambda name: name == "xterm"), patch.object(app.subprocess, "Popen") as start:
             with patch.object(app.engine_process, "port_user", lambda port: "nginx (PID 5)"):
                 app.EngineApp.launch(panel, key)
@@ -270,7 +343,7 @@ class AppTests(unittest.TestCase):
 
     def test_stop_ends_only_the_chosen_engine_and_switch_all(self):
         one, two = self.launcher("a", "a.sh"), self.launcher("b", "b.sh")
-        panel = SimpleNamespace(running={k: Running(k, 9, 8000, (9,)) for k in (one, two)}, launch=Mock(), status=Mock(),
+        panel = SimpleNamespace(tuning="", running={k: Running(k, 9, 8000, (9,)) for k in (one, two)}, launch=Mock(), status=Mock(),
                                 stopping_text=lambda keys: "", ask=lambda *args: args[-1](), work=lambda _, job, done: done(job()))
         with patch.object(app.engine_process, "stop", return_value=[]) as stop:
             app.EngineApp.change(panel, None, (one,))
@@ -302,7 +375,7 @@ class AppTests(unittest.TestCase):
         self.addCleanup(app.IMPORTS.clear)
         watch = SimpleNamespace(page=True, tries=0, look=Mock(return_value=True), idle=Mock(return_value=idle), stuck=lambda: 0)
         panel = SimpleNamespace(**{**dict(running={now: Running(now, 9, 8000, (9,))}, watches={(now, 9): watch}, fallback=(default, 30), stay=set(),
-                                          busy=False, pending=("", 0), editing=None, launch=Mock(), work=lambda _, job, done: done(job())), **other})
+                                          busy=False, pending=("", 0), editing=None, tuning="", launch=Mock(), work=lambda _, job, done: done(job())), **other})
         for name in "default_waits", "idle_enough", "return_text":
             setattr(panel, name, getattr(app.EngineApp, name).__get__(panel))
         return panel, default, now, watch
@@ -388,7 +461,7 @@ class AppTests(unittest.TestCase):
         key = self.launcher("server --port 8001", "a.sh")
         app.IMPORTS.add(key)
         self.addCleanup(app.IMPORTS.clear)
-        panel = SimpleNamespace(read=(0, None, None, None))
+        panel = SimpleNamespace(tuned={}, read=(0, None, None, None))
         read = app.EngineApp.read_launchers
         self.assertEqual(read(panel)[0], {key: 8001})
         with patch.object(app.engine_process, "launcher_port", side_effect=AssertionError):
@@ -470,7 +543,7 @@ class AppTests(unittest.TestCase):
         folder = self.root / "fast"
         (folder / ".git").mkdir(parents=True)
         item = {"name": "Fast", "folder": str(folder), "repo": "https://github.com/a/fast", "build": "make x", "own": True, "show": True, "state": "done"}
-        panel = SimpleNamespace(status=Mock(), refresh=Mock(), render=Mock(), ask=Mock(), open_folder=Mock(), selected=None)
+        panel = SimpleNamespace(status=Mock(), refresh=Mock(), render=Mock(), ask=Mock(), open_folder=Mock(), first_launcher=Mock(), selected=None)
         app.EngineApp.end_build(panel, item)
         panel.open_folder.assert_called_once_with(str(folder))
         self.assertEqual((panel.selected, app.CATEGORIES["Fast"]["match"], app.CATEGORIES["Fast"]["build"]), ("Fast", [str(folder)], "make x"))
@@ -479,6 +552,32 @@ class AppTests(unittest.TestCase):
         panel.ask.assert_called_once()
         app.EngineApp.end_build(panel, {**item, "name": "Other", "folder": "/nowhere", "state": "download-failed"})
         panel.ask.assert_called_once()
+
+    def test_first_engine_goes_on_to_its_model_or_says_why_not(self):
+        folder = self.root / "fast"
+        (folder / ".git").mkdir(parents=True)
+        item = {"name": "Fast", "folder": str(folder), "repo": "https://github.com/a/fast", "build": "make x", "own": False, "show": False,
+                "state": "done", "first": True, "tried": ["hip"]}
+        panel = SimpleNamespace(status=Mock(), refresh=Mock(), render=Mock(), ask=Mock(), create_launcher=Mock(), first_launcher=Mock(),
+                                build_engine=Mock(), get_engine=Mock(), selected=None, guided="")
+        panel.first_failed = lambda *found: app.EngineApp.first_failed(panel, *found)
+        app.EngineApp.end_build(panel, item)
+        self.assertEqual(panel.create_launcher.call_args.args[0], "Fast")
+        panel.first_launcher.assert_not_called()
+        plan = SimpleNamespace(backends=("hip", "vulkan", "cpu"))
+        with patch.object(app.engine_build, "plan_at", return_value=plan), \
+                patch.object(app.engine_build, "simple_backend", lambda plan, makers, folder, tried=(): "vulkan" if "hip" in tried else "hip"):
+            for output, words, avoid in (("a.c: error: odd", "for your graphics card, with Vulkan", ["hip"]), ("No space left on device", "disk is full", [])):
+                app.EngineApp.end_build(panel, {**item, "state": "build-failed"}, output)
+                title, details, action, again = panel.ask.call_args.args
+                self.assertEqual((title, action), ("Fast was not built", "Try again"))
+                self.assertIn(words, details)
+                again()
+                self.assertEqual(panel.build_engine.call_args.args, (plan, True, {"folder": str(folder), "tried": ["hip"], "avoid": avoid}))
+        app.EngineApp.end_build(panel, {**item, "folder": "/nowhere", "state": "download-failed"}, "Could not resolve host: github.com")
+        self.assertIn("internet", panel.ask.call_args.args[1])
+        panel.ask.call_args.args[3]()
+        panel.get_engine.assert_called_once_with(item["repo"])
 
     def test_monitor_page_of_an_engine(self):
         key = self.launcher("vllm serve x")

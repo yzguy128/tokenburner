@@ -4,14 +4,42 @@
 
 <p align="center"><b>Run your local LLM engines from one window, and stay current with new commits for your favorite open source engines.</b><br>
 Start, stop and switch llama.cpp, vLLM, or anything else you start with a Bash script.<br>
-See what is new on GitHub, let your own model compare it with your local changes, then update.<br>
+Tune each model for your graphics cards, and let your own model compare new commits with your local changes before you update.<br>
 For Linux, with AMD and NVIDIA cards.</p>
 
 <p align="center"><img src="docs/main.png" alt="The main window: the running engine on top, favorites of several engines with their graphics cards, and memory at the bottom" width="760"></p>
 
 <p align="center"><sub>The pictures show example engines and models.</sub></p>
 
-## ✨ New in 1.6
+## ✨ New in 2.0
+
+- 🎯 **Tune.** Find the fastest settings for a model on your own graphics cards. Tokenburner tries them one at a time, measures, and keeps only what is faster.
+- 🚀 **Your first engine, without any AI.** Tokenburner downloads and builds llama.cpp for your graphics card, offers to install missing tools, and explains a failure in plain words.
+- 🧭 **Create launcher is back, as a guide.** Four steps: the model, safe settings, the port and a last look. Then the model starts.
+- ✏️ **Context length, next to the name.** The pencil changes both. Your script stays as it is.
+- 🧠 **Warnings before a start fails.** The guide notices a port in use and a model that probably needs too much memory, and offers another port or a shorter context.
+- 🔀 **Smarter builds.** For engines that support both AMD and NVIDIA, the app picks the right one. If an engine cannot run on your card, a first-time user hears it before the download.
+- 📂 **No hunting for the right folder.** Choose an engine's folder, and the app says whether it found the program. Picked `build/bin`? It takes the main folder.
+- 🧹 **A calmer first start.** Buttons that you cannot use yet stay hidden until you have an engine.
+
+### 🎯 Tune a model for your graphics cards
+
+Click the gauge next to a model. Tokenburner restarts its engine with one change at a time and measures how fast it reads prompts and writes answers.
+The model itself sees every result and proposes the next test, but only the measurements decide what is kept. At the end you see the speed before and after.
+
+<p align="center"><img src="docs/tune.png" alt="The window before tuning: what it does, how long it takes, and what happens meanwhile" width="560"></p>
+
+It works with Pyroclast, llama.cpp and vLLM. Your script is never changed, and **Forget tuning** takes you back. Sometimes the usual settings are already the fastest; then the app says so.
+
+### 🧭 From a model file to a running model
+
+<p align="center"><img src="docs/create-launcher.png" alt="Step 2 of 4 of the launcher guide: the context length and the number of chats, with safe values" width="560"></p>
+
+### 👋 From a running engine to your first launcher
+
+<p align="center"><img src="docs/getting-started.png" alt="The welcome page: connected to a running llama.cpp, with its folder, launcher and model found, and a button to set it up" width="640"></p>
+
+### New in 1.6
 
 | | |
 |---|---|
@@ -20,15 +48,10 @@ For Linux, with AMD and NVIDIA cards.</p>
 | 🤝 **AI help before your first launcher** | A connected engine can read build guides and new commits for you, also when the app did not start it. |
 | 🛡️ **Idle Protection** | The new name of the default model, with an icon of its own. Your setting stays. |
 
-### 👋 From a running engine to your first launcher
-
-<p align="center"><img src="docs/getting-started.png" alt="The welcome page: connected to a running llama.cpp, with its folder, launcher and model found, and a button to set it up" width="640"></p>
-
 ### New in 1.5
 
 | | |
 |---|---|
-| 📝 **Create launcher** *(coming soon)* | Switched off for now, while we work on a guided setup. Import a launcher instead. |
 | 🔨 **Build commands found for you** | The app recognizes how you built an engine. If it can't, your running model looks in the guide, and the app fits in your own build folder. |
 | 🎛️ **Every graphics card** | Memory bars for 4, 6, 8 or more cards, in a window of the same size. |
 | 📁 **Folder icons** | Open an engine's folder from its page, for example to be sure before you delete it yourself. |
@@ -72,7 +95,10 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 
 ### 👋 Get started
 
-- **A welcome page.** It is there until you have your first engine or launcher, and offers the two ways to begin.
+- **A welcome page.** It is there until you have your first engine or launcher, and offers the ways to begin.
+- **Your first engine, without any AI.** Nothing installed yet? On the welcome page choose **Add engine…**, **From GitHub**. Tokenburner recommends
+  llama.cpp, picks the build that fits your graphics card, offers to install missing tools, and builds it by its own rules. If the build
+  fails, it says why in plain words and lets you try again. Then it helps you choose a model and starts it.
 - **Connect to a running engine.** Enter its IP address and port. It can then help with builds and updates; the app does not start or stop it.
 - **One-click setup.** For an engine on this computer the app looks which folder and launcher it was started from. It shows you what it found,
   and adds both only after you agree. The number of slots it runs with is taken over too. The launcher is not changed and the engine keeps running.
@@ -91,7 +117,14 @@ Tokenburner puts all of that in one window. You keep your own engines and script
   after you close and reopen it.
 - **Slots.** Set 1 to 16 chats at once with a slider next to a model, for every launcher that uses `TOKENBURNER_SLOTS`.
   For the others, the app shows the number it finds in the script.
-- **Create launcher** *(coming soon)*. The button is switched off while we work on a guided setup. Launchers that the app wrote before keep working.
+- **Tune.** The gauge next to a model finds its fastest settings on your cards: it restarts the engine with one change at a time and measures prompts of
+  1K, 4K and 16K tokens and the writing speed. Your model proposes the next test; the measurements decide. The app uses the result at every start from here and
+  never changes the script. It can go on after the app or the computer was restarted. If the script, engine or model changes, the gauge tells you to tune again.
+- **Create launcher.** A guide in four steps: choose the model, its context length and chats, and the port, and check everything. The app writes the script
+  for llama.cpp, vLLM or Pyroclast and starts it. For other engines it suggests a command to check, and a running model can look in the engine's guide.
+- **Context length.** The pencil next to a model changes its context length, for every launcher that uses `TOKENBURNER_CTX`.
+- **Errors in plain words.** If a launcher that the app wrote fails, its terminal stays open and names the likely cause, like a port in use,
+  too little memory or a model that the engine cannot read.
 - **Sorted for you.** Import a launcher on an engine's page. If the script starts another engine in your list, the app
   tells you and puts it there instead.
 
@@ -109,11 +142,11 @@ Tokenburner puts all of that in one window. You keep your own engines and script
 
 ### 🔧 Build and update
 
-- **Get an engine from GitHub.** Paste its address. The app reads how it is built, checks for the tools you need, and **Fetch**
-  installs the missing ones in a terminal. You choose the folder and the graphics card; it downloads and builds the engine in a
-  terminal and adds it to the list, with the icon from its repository. The model you are running reads the engine's guide and
-  checks the build command. It knows CMake projects like llama.cpp and Rust projects; for others, enter the command from
-  their guide.
+- **Get more engines from GitHub.** For these a model has to run, because it helps with the build. Paste the address. The app reads how
+  it is built, checks for the tools you need, and **Fetch** installs the missing ones in a terminal. You choose the folder and the
+  graphics card; it downloads and builds the engine in a terminal and adds it to the list, with the icon from its repository. The model
+  you are running reads the engine's guide and checks the build command. It knows CMake projects like llama.cpp and Rust projects; for
+  others, enter the command from their guide.
 - **Build commands found for you.** The app recognizes how you built an engine and fills in the command. If it can't, it links to the
   engine's GitHub page, and your running model looks for the command in the guide. You decide whether to use it.
 - **Update notices.** Give an engine its GitHub address and the app lists new commits.
@@ -209,10 +242,19 @@ Set `TOKENBURNER_NO_RELEASE_CHECK=1` to turn the check off.
 **Is an engine running already?** Enter its address on the welcome page, like `127.0.0.1:8080`, and choose **Connect**. If the app finds its folder and
 launcher, choose **Set up engine**, and you are done. If not, the engine can still help you, and you add it by hand:
 
-1. Choose **Add engine…**, then **On this computer**. Give the engine a name and its folder, and if you like its GitHub address
-   and a logo. No engine yet? Choose **From GitHub**, and the app downloads and builds one for you.
+1. Choose **Add engine…**, then **On this computer**. Give the engine a name and its main folder, like `~/llama.cpp` (not the
+   `bin` folder inside it), and if you like its GitHub address and a logo. The app says whether it finds the engine's program there. No engine yet? Choose **From GitHub**, and the app downloads and builds one for you.
    No logo at hand? Pick one of the eight icons that come with the app.
-2. On the engine's page, choose **Import launcher…** and pick your launcher. It is a Bash script that starts one engine with one model:
+2. Choose **Create launcher…** and go through four steps. First click **Choose model…** and pick your model's `.gguf` file, or any `.safetensors`
+   file in its folder. Then look at the launch parameters, which are safe values to start with, and choose the port. The final review shows
+   everything; **Create Launcher and Start Model** saves the script, adds it to your list and runs it. If the port is in use or the
+   memory will probably not do, the app says so and offers another port or a shorter context. Use it as often as you like.
+
+   To change the script later, ask the model itself: connect your favorite harness to its address, let it edit the script, and restart the
+   engine with Tokenburner.
+   If the engine then ends with an error, its terminal stays open and names the likely cause.
+
+Have a launcher already? Choose **Import launcher…** instead. It is a Bash script that starts one engine with one model:
 
 ```bash
 #!/usr/bin/env bash
@@ -240,6 +282,9 @@ next start on. Until you choose, and without the app, the number after `:-` is u
 llama-server -m model.gguf --port 8080 --parallel "${TOKENBURNER_SLOTS:-1}"      # llama.cpp
 vllm serve org/model --port 8000 --max-num-seqs "${TOKENBURNER_SLOTS:-1}"        # vLLM
 ```
+
+`TOKENBURNER_CTX` does the same for the context length, as in `-c "${TOKENBURNER_CTX:-32768}"`; the pencil next to the model changes it.
+For vLLM, `${TOKENBURNER_OPTIONS:-}` at the end of the line lets **Tune** try settings.
 
 More slots need more graphics memory or leave less context for each chat, depending on the engine.
 
@@ -270,9 +315,15 @@ More slots need more graphics memory or leave less context for each chat, depend
 
 ## What has been tested
 
-Developed and tried on Ubuntu 24.04 with two AMD RX 7900 XTX cards, where the app also built llama.cpp for ROCm. **Fetch** was only tried
-with a stand-in for the real install, and CUDA and Vulkan builds have not been tried. NVIDIA memory reading is only tested with sample `nvidia-smi` output,
-and other systems and terminals have not been tried yet. Reports are welcome in the issues.
+Developed and tried on Ubuntu 24.04 with two AMD RX 7900 XTX cards, where the app also built llama.cpp for ROCm without any AI running.
+
+- **Tune** ran from start to end on a real Pyroclast with a 95B model. It tried 10 settings, and the usual ones were already the fastest. With llama.cpp and vLLM it has
+  not been tried on a real engine yet, only with a simulated one.
+- **Create launcher** was tried with a simulated engine, and not yet with a real vLLM.
+- **Fetch** was only tried with a stand-in for the real install, and CUDA and Vulkan builds have not been tried.
+- NVIDIA memory reading is only tested with sample `nvidia-smi` output, and other systems and terminals have not been tried yet.
+
+Reports are welcome in the issues.
 
 ## Tests
 

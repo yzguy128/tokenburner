@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """A control panel for local LLM engines: start, stop, switch and watch the Bash launchers you import."""
+import hashlib
 import json
 import os
 import re
@@ -31,11 +32,13 @@ import engine_load
 import engine_page
 import engine_process
 import engine_review
+import engine_tune
 import engine_update
 import engine_discover
 from engine_detect import detect_engine, match_path
 from engine_gpu import launcher_layout
-from engine_model import built_programs, describe_model, freed_model, launcher_files, launcher_slots, program_folder, scripts_of
+from engine_model import (built_programs, describe_model, freed_model, launcher_files, launcher_slots, program_folder, scripts_of,
+                          words_of)
 from engine_names import tell_apart
 
 APP_NAME = "Tokenburner"
@@ -51,9 +54,14 @@ RELEASE_SECONDS = 24 * 3600  # between looks for a new release of this app
 IMPORT_FILE = CONFIG / "launchers.json"
 CATEGORY_FILE = CONFIG / "engines.json"  # added engines, and which engine each launcher belongs to
 SLOTS_FILE = CONFIG / "slots.json"  # slots, for the launchers where the user chose
+CONTEXT_FILE = CONFIG / "contexts.json"  # context lengths in tokens, for the launchers where the user chose
+SEEN_FILE = CONFIG / "seen-contexts.json"  # context lengths that launchers last ran with by themselves
+TUNED_FILE = CONFIG / "tuned.json"  # what tuning found, written by engine_tune.py
+TUNING = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "tokenburner/tuning"  # tunings at work, and their logs
 NAMES_FILE = CONFIG / "names.json"  # names, for the launchers where the user wrote one
 FAVORITES_FILE = CONFIG / "favorites.json"  # the launchers with a star
 LONGEST_NAME = 60
+CONTEXTS = 512, 10_000_000  # tokens that can be chosen
 MOST_SLOTS = 16  # the end of the slider; an engine may allow fewer
 SLOT_SETTINGS = "TOKENBURNER_SLOTS", "PYROCLAST_SLOTS"  # what a script may use to receive the choice
 LOGO_DIR = CONFIG / "logos"
@@ -78,6 +86,7 @@ else
   esac
 fi
 read -rp "Press Enter to close."'''
+BUSY_TUNING = "A model is being tuned. Wait for it, or stop the tuning first."
 LOADING = "Loading in the terminal. Check there for startup details."
 
 IMPORTS = set()
@@ -307,6 +316,63 @@ def load_slots():
         return {}
 
 
+def load_contexts(file=None):
+    """Context lengths by launcher. A damaged file only loses the choices."""
+    try:
+        return {key: n for key, n in json.loads((file or CONTEXT_FILE).read_text()).items() if type(n) is int and CONTEXTS[0] <= n <= CONTEXTS[1]}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def context_length(text):
+    """Tokens from what a user writes: 32768, 32,768 or 32k. 0 for an empty text, which leaves it to the script."""
+    text = re.sub(r"[\s,._']", "", text).lower()
+    if not text:
+        return 0
+    found = re.fullmatch(r"(\d{1,8})(k?)", text)
+    n = int(found[1]) * (1024 if found[2] else 1) if found else 0
+    if not CONTEXTS[0] <= n <= CONTEXTS[1]:
+        raise ValueError(f"Write a number of tokens from {CONTEXTS[0]} to {CONTEXTS[1]:,}, such as 32768 or 32k.")
+    return n
+
+
+def engine_kind(key):
+    """"pyroclast", "llama", "vllm", or "" for an engine whose settings the app does not know."""
+    if is_pyroclast(key):
+        return "pyroclast"
+    try:
+        names = {Path(word).name for words in words_of(key, MODELS) for word in words[:4]}
+    except (OSError, UnicodeError):
+        return ""
+    return "llama" if "llama-server" in names else "vllm" if "vllm" in names else ""
+
+
+def context_setting(key):
+    """(variable that hands a context length to the script or "", [lengths the script chooses itself])"""
+    code = code_of(key)
+    name = next((m[1] for m in re.finditer(r"\$\{?(\w*(?:CTX|CONTEXT|MAX_MODEL_LEN)\w*):?[-+]", code)
+                 if not re.search(rf"^\s*(?:export\s+)?{m[1]}=(?![\"']?\$\{{{m[1]}\b)", code, re.M)), "")
+    if name:
+        return name, sorted({int(n) for n in re.findall(rf"\$\{{{name}:?-(\d{{3,8}})\}}", code)})
+    try:
+        for words in words_of(key, MODELS):
+            for index, word in enumerate(words):
+                flag, equals, value = word.partition("=")
+                value = value if equals else words[index + 1] if index + 1 < len(words) else ""
+                if flag in engine_process.CONTEXT and re.fullmatch(r"\d{3,8}", value):
+                    return "", [int(value)]
+    except (OSError, UnicodeError):
+        pass
+    fixed = any(re.search(rf"(?<![\w-]){re.escape(flag)}(?![\w-])", code) for flag in engine_process.CONTEXT)
+    return "LLAMA_ARG_CTX_SIZE" if engine_kind(key) == "llama" and not fixed else "", []
+
+
+def fingerprint(key):
+    """Changes when the script, the engine's program or the model does: then what tuning found may no longer hold."""
+    files = [*launcher_scripts(key), *sorted(set(built_programs(key, MODELS))), *(str(p) for group in loaded_files(key).values() for p in group)]
+    return hashlib.sha1(repr([(file, stamp(file)) for file in files]).encode()).hexdigest()
+
+
 def load_names():
     """The user's names by launcher. A damaged file only loses the names."""
     try:
@@ -430,6 +496,10 @@ def import_text(path, page):
     return "\n".join(lines)
 
 
+KITS = {"hip": "your AMD graphics card, with ROCm", "cuda": "your NVIDIA graphics card, with CUDA",  # what a build will use, for beginners
+        "vulkan": "your graphics card, with Vulkan", "cpu": "your processor, which is slower than a graphics card"}
+
+
 def new_engine_place():
     """The folder to propose for a new engine: beside the others, if most of them share one."""
     folders = [str(Path(word).parent) for item in CATEGORIES.values() for word in item["match"] if word.startswith("/")]
@@ -442,12 +512,6 @@ def new_launcher_place():
     folders = [str(Path(key).parent) for key in sorted(IMPORTS)]
     most = max(folders, key=folders.count, default="")
     return Path(most) if most and folders.count(most) * 2 >= len(folders) and os.access(most, os.W_OK) else LAUNCHERS
-
-
-def model_places():
-    """The folders to look for models in: the usual ones and those of the models that launchers use."""
-    used = [file.parent for key in sorted(IMPORTS) for file in (launcher_files(key, MODELS) or {}).get("Model", ())]
-    return [MODELS, *engine_launch.PLACES, *dict.fromkeys(used)]
 
 
 def free_port(first):
@@ -674,6 +738,8 @@ headerbar {background:#202122; color:#edf0f1; border-bottom:1px solid #292e30;}
 .panel button.rename {padding:2px; min-height:0; min-width:0; color:#6d787d;}
 .panel button.rename:hover {color:#edf0f1;}
 .panel entry.name {min-height:26px; padding:0 8px; font-weight:bold;}
+popover.panel {background:transparent;}
+popover.panel > contents, popover.panel > arrow {background:#12191b; border:1px solid #343b3d; color:#edf0f1;}
 .panel button.choice {padding:14px; font-weight:normal;}
 .panel button.default {border:1px solid #2a3134; border-left:3px solid #2a3134; border-radius:4px; padding:7px 10px;}
 .panel button.default.live {border-left-color:#ff8745;}
@@ -690,6 +756,7 @@ headerbar {background:#202122; color:#edf0f1; border-bottom:1px solid #292e30;}
 .panel scale.slots slider {background:#edf0f1; border:none; box-shadow:none; min-width:13px; min-height:13px; margin:-4px; border-radius:7px;}
 .surface {background:#0d1213; border:1px solid #252c2e; border-radius:7px;}
 .welcome-card {padding:18px;}
+.panel radio:checked {background:#ff8745; border-color:#ff8745; color:#17100b;}
 .suggestion {background:#1a120d; border:1px solid #a35a31; border-radius:7px; padding:14px;}
 .suggestion .command {font-family:monospace; font-size:13px; background:#080c0d; border-radius:4px; padding:10px;}
 .live {background:#101415; border-left:3px solid #ff8745;}
@@ -831,17 +898,6 @@ def button(text, callback, classes=""):
     return style(widget, classes)
 
 
-def coming_soon(widget):
-    """A button that is not ready to be used yet, with a note below it. It stays in line with the buttons beside it."""
-    widget.set_sensitive(False)
-    area = box(True, 2)
-    area.set_valign(Gtk.Align.CENTER)
-    for item in label("", "commit"), widget, label("Coming soon", "commit"):
-        item.set_halign(Gtk.Align.CENTER)
-        area.append(item)
-    return area
-
-
 def clear(widget):
     while child := widget.get_first_child():
         widget.remove(child)
@@ -862,6 +918,11 @@ class EngineApp(Gtk.Application):
         self.selected = None
         self.state = None
         self.slots = load_slots()
+        self.lengths, self.seen = load_contexts(), load_contexts(SEEN_FILE)
+        self.tuned, self.tuned_stamp = engine_tune.load_tuned(TUNED_FILE), stamp(TUNED_FILE)
+        self.tunings = {}  # launcher -> state of a tuning that is not over, or that the user has not seen the end of
+        self.tuning = ""  # the launcher that is being tuned now
+        self.fingerprints = {}  # launcher -> fingerprint(), as of the last reading
         self.editing = None  # the field in which a name is being written
         NAMES.update(load_names())
         STARRED.update(load_favorites())
@@ -911,7 +972,8 @@ class EngineApp(Gtk.Application):
         self.release = button("", self.show_release_notes, "release")
         self.release.set_visible(False)
         side.append(self.release)
-        side.append(button("Add engine…", self.add_engine))
+        self.add_button = button("Add engine…", self.add_engine)
+        side.append(self.add_button)
         self.default = button("", self.choose_fallback, "nav default")
         line = box(gap=10)
         sign = Gtk.Image.new_from_file(str(APP_DIR / "icons/idle-protection.svg"))
@@ -995,6 +1057,7 @@ class EngineApp(Gtk.Application):
         threading.Thread(target=self.watch_updates, daemon=True).start()
         if not os.environ.get("TOKENBURNER_NO_RELEASE_CHECK"):
             threading.Thread(target=self.watch_release, daemon=True).start()
+        # This fork does not look for releases: installing one would replace the fork's own changes.
         threading.Thread(target=self.watch_chats, daemon=True).start()
         threading.Thread(target=self.watch_pages, daemon=True).start()
         self.window.present()
@@ -1040,6 +1103,7 @@ class EngineApp(Gtk.Application):
                 watch.look()
                 if (key, item.pid) not in self.contexts and (watch.page or watch.tries > 3):  # it is ready to answer
                     self.contexts[key, item.pid] = engine_process.context((item.pid, *item.pids)) or engine_load.context(item.port)
+                    self.remember_length(key, self.contexts[key, item.pid])
             for known in [known for known in self.contexts if known[1] not in {item.pid for item in self.running.values()}]:
                 self.contexts.pop(known, None)
             for known in [known for known in self.watches if known[1] not in {item.pid for item in self.running.values()}]:
@@ -1072,12 +1136,14 @@ class EngineApp(Gtk.Application):
     def default_waits(self):
         """Whether another model runs in the place of the default model."""
         key = self.fallback[0]
-        return bool(key in IMPORTS and self.running and key not in self.running and available(key))
+        return bool(not self.tuning and key in IMPORTS and self.running and key not in self.running and available(key))
 
     def return_text(self, key, item):
         """What the card of a running engine says about a chat that hangs, or about going back to the default model."""
         watch = self.watches.get((key, item.pid))
         if not watch:
+            return ""
+        if self.tuning:
             return ""
         if (stuck := watch.stuck()) >= STUCK:
             return f"⚠ An answer has not moved on for {stuck / 60:.0f} minutes. The engine may hang."
@@ -1098,7 +1164,7 @@ class EngineApp(Gtk.Application):
 
     def return_to_default(self):
         """Stop what is idle and start the default model again. Never while the user is in the middle of something."""
-        if self.busy or self.pending[0] or self.editing or not self.default_waits() \
+        if self.busy or self.pending[0] or self.editing or self.tuning or not self.default_waits() \
                 or any(isinstance(w, Gtk.Dialog) and w.get_visible() for w in Gtk.Window.list_toplevels()):
             return
         target, known = self.fallback[0], [(key, item.pid) for key, item in self.running.items()]
@@ -1613,6 +1679,10 @@ class EngineApp(Gtk.Application):
 
     def update_engine(self, source, commit, launchers, build=""):
         """Stop an engine and move it to commit; with a build command, compile it in a terminal."""
+        if self.tuning:
+            self.status.set_text(BUSY_TUNING)
+            return
+
         def job():
             for key in launchers:
                 if left := engine_process.stop(key):
@@ -1643,6 +1713,9 @@ class EngineApp(Gtk.Application):
         self.work(f"Updating {source.name}…", job, done)
 
     def undo_update(self, name):
+        if self.tuning:
+            self.status.set_text(BUSY_TUNING)
+            return
         item = self.undoable.get(name)
         launchers = [key for key in self.running if family(key) == name]
 
@@ -1733,6 +1806,7 @@ class EngineApp(Gtk.Application):
         DESCRIBED.clear()
         DESCRIBED.update((key, imported_model(key)) for key in IMPORTS)
         name_variants()
+        self.fingerprints = {key: fingerprint(key) for key in self.tuned if key in IMPORTS}
         layouts = tuple((key, gpu_layout(key), available(key), family(key), profile(key)) for key in sorted(IMPORTS))
         files = list(dict.fromkeys(file for key in sorted(IMPORTS) for file in (key, *launcher_scripts(key))))
         self.read = time.monotonic(), files, [stamp(file) for file in files], (ports, layouts)
@@ -1829,8 +1903,8 @@ class EngineApp(Gtk.Application):
             running.append(self.manual_form())
         area.append(running)
 
-        managed = card("Add an engine manually", "folder-symbolic")
-        managed.append(note("Or, if you prefer, manually add your engine's folder location on disk"))
+        managed = card("Add your first engine", "folder-symbolic")
+        managed.append(note("Add it by providing a GitHub link or tell Tokenburner where it is on disk."))
         add = button("Add engine…", self.add_engine, "go")
         add.set_halign(Gtk.Align.START)
         managed.append(add)
@@ -1894,6 +1968,7 @@ class EngineApp(Gtk.Application):
         if self.busy:
             return True
         self.watch_builds()
+        self.watch_tuning()
         ports, layouts = self.read_launchers(force)
         running = {item.launcher: item for item in engine_process.running(IMPORTS, ports)}
         if self.pending[0] and (self.pending[0] in running or time.monotonic() > self.pending[1]):
@@ -1908,7 +1983,8 @@ class EngineApp(Gtk.Application):
                 self.test_update(key, running[key].port)
         self.served = serving
         state = ([(key, item.pid, item.port) for key, item in running.items()], self.pending, layouts,
-                 self.manual, self.manual_error, self.manual_checking, self.discovery, self.manual_models)
+                 self.manual, self.manual_error, self.manual_checking, self.discovery, self.manual_models, self.tuning, self.tuned_stamp,
+                 tuple(self.tunings))
         if not force and state == self.state:
             return True
         self.state, self.running = state, running
@@ -1923,7 +1999,16 @@ class EngineApp(Gtk.Application):
             self.server.append(self.running_row(key, item))
         first_use = not IMPORTS and not CATEGORIES and not self.builds and not running and not self.pending[0]
         self.server.set_visible(not first_use)
-        if not running and not first_use:
+        if not running and self.tuning:
+            info = box(gap=14, pad=16)
+            words = box(True, 4)
+            words.set_hexpand(True)
+            words.append(label(f"Tuning {profile(self.tuning)[0]}", "strong"))
+            words.append(label("The engine is restarting for the next test.", "subtle"))
+            info.append(words)
+            info.append(button("Stop tuning…", self.stop_tuning))
+            self.server.append(info)
+        elif not running and not first_use:
             info = box(True, 4, 16)
             if self.manual and not IMPORTS:
                 title, text = "Manual engine connected", (
@@ -1940,7 +2025,7 @@ class EngineApp(Gtk.Application):
                 elif not IMPORTS:  # one may run, but only those of imported launchers are noticed
                     title, text = "No engine detected by Tokenburner", (
                         "An engine is already running? Enter its IP:port to use it for AI assistance.\n"
-                        "To manage engines yourself, add one and import its launcher.")
+                        "To manage engines yourself, add one and create or import its launcher.")
                 info.append(label(title, "strong"))
                 text = label(text, "subtle")
                 text.set_wrap(True)
@@ -2003,7 +2088,10 @@ class EngineApp(Gtk.Application):
             watch = button("Monitor", lambda: self.open_dashboard(key), "quiet")
             watch.set_tooltip_text(f"Open the dashboard that comes with {family(key)}\n{script}")
             row.append(watch)
-        row.append(button("Stop", lambda: self.change(None, (key,))))
+        if self.tuning:
+            row.append(button("Stop tuning…", self.stop_tuning))
+        else:
+            row.append(button("Stop", lambda: self.change(None, (key,))))
         return row
 
     def open_dashboard(self, key):
@@ -2020,10 +2108,11 @@ class EngineApp(Gtk.Application):
         except OSError as exc:
             self.status.set_text(str(exc))
 
-    def helper(self, purpose, ready=lambda key, port: None):
+    def helper(self, purpose, ready=lambda key, port: None, required=False):
         """A line for a window: which running model helps there. If none runs, the user can start one right here.
 
         ready(key, address) is called once, when a model is there. The address is a port or a manual Endpoint.
+        required: the window does not go on without one.
         Returns the area and its text.
         """
         area, text = box(True, 8), label("", "accent")
@@ -2069,6 +2158,9 @@ class EngineApp(Gtk.Application):
                 text.set_text(f"{profile(loading)[0]} is loading. This can take a few minutes; its terminal shows more.")
             elif asked[0]:
                 text.set_text(problem[0] or f"{profile(asked[0])[0]} did not start. Its terminal says why.")
+            elif required:
+                text.set_text(f"A model has to run first, to {purpose}. " + ("Start one here." if keys else
+                              "Create a launcher for an engine in your list, and start it." if CATEGORIES or IMPORTS else ""))
             elif not IMPORTS:
                 text.set_text(f"No model is running to {purpose}. Enter its IP:port in the main window, or go on without it.")
             else:
@@ -2142,6 +2234,8 @@ class EngineApp(Gtk.Application):
         self.stars = {}
         self.chosen = None
         first_use = not IMPORTS and not CATEGORIES and not self.builds and not self.running and not self.pending[0]
+        self.add_button.set_visible(bool(groups))  # until then the page itself has this button
+        self.default.set_visible(bool(groups))  # nothing to protect yet
         self.server.set_visible(not first_use)
         self.head.set_visible(not first_use)
         self.news.set_visible(not first_use)
@@ -2204,10 +2298,17 @@ class EngineApp(Gtk.Application):
             self.nav.append(item)
             if name == self.selected:
                 self.chosen = item
+        if not groups and self.builds:
+            self.head.append(label("Your first engine is on its way", "heading"))
+            wait = box(True, 12, 14)
+            wait.append(label("Its terminal shows the progress. You need not do anything there.\n"
+                              "When it is done, Tokenburner helps you choose a model.", "subtle"))
+            self.rows.append(wait)
+            return
         if not groups:
             self.head.append(label("No engines yet", "heading"))
             start = box(True, 12, 14)
-            start.append(label("Add an engine first. It gets a page of its own, where you import its launchers:\n"
+            start.append(label("Add an engine first. It gets a page of its own, where you create or import its launchers:\n"
                                "the Bash scripts that each start it with one model.", "subtle"))
             first = button("Add engine…", self.add_engine, "go")
             first.set_halign(Gtk.Align.START)
@@ -2234,18 +2335,14 @@ class EngineApp(Gtk.Application):
             back.set_tooltip_text("Put back the code and the program from before the last update")
             self.head.append(back)
         if self.selected in CATEGORIES:
-            self.head.append(coming_soon(button("Create launcher…", lambda n=self.selected: self.create_launcher(n))))
+            self.head.append(button("Create launcher…", lambda n=self.selected: self.create_launcher(n)))
             self.head.append(button("Import launcher…", lambda n=self.selected: self.import_launcher(n)))
         if not chosen:
             self.head.append(self.trash(ids, self.selected, self.selected))
         if not ids:
             empty = box(True, 12, 14)
             empty.append(label(f"No launchers yet. A launcher is a small script that starts {self.selected} with one model.\n"
-                               "Import a script that you have.", "subtle"))
-            if self.selected in CATEGORIES:
-                first = button("Import launcher…", lambda n=self.selected: self.import_launcher(n), "go")
-                first.set_halign(Gtk.Align.START)
-                empty.append(first)
+                               "Choose Create launcher… above to let the app write one, or import one that you have.", "subtle"))
             self.rows.append(empty)
         listed = ids if chosen else sorted(ids, key=profile)
         slots = any(takes_slots(k) or launcher_slots(k, MODELS) for k in listed)
@@ -2277,11 +2374,12 @@ class EngineApp(Gtk.Application):
             heading = box(gap=4)
             title.set_hexpand(False)
             heading.append(title)
-            pencil = button("", lambda k=key, h=heading: self.edit_name(k, h), "quiet icon rename")
+            pencil = button("", lambda k=key, h=heading: self.edit_launcher(k, h), "quiet icon rename")
             pencil.set_icon_name("document-edit-symbolic")
-            pencil.set_tooltip_text("Change the name")
-            pencil.update_property([Gtk.AccessibleProperty.LABEL], [f"Change the name of {name}"])
+            pencil.set_tooltip_text("Change the name and the context length")
+            pencil.update_property([Gtk.AccessibleProperty.LABEL], [f"Change the name and the context length of {name}"])
             heading.append(pencil)
+            heading.append(self.tune_button(key, name))
             info.append(heading)
             second = box(gap=7)
             second.append(subtitle)
@@ -2331,7 +2429,7 @@ class EngineApp(Gtk.Application):
                 place(row, "action", running)
             else:
                 go = button("Switch" if self.running else "Start", lambda k=key: self.change(k), "go")
-                go.set_sensitive(ready and not self.pending[0])
+                go.set_sensitive(ready and not self.pending[0] and not self.tuning)
                 go.set_valign(Gtk.Align.CENTER)
                 place(row, "action", go)
             if not chosen:  # the star takes it off this page; removing it from the app belongs to its engine's page
@@ -2380,7 +2478,7 @@ class EngineApp(Gtk.Application):
         icon.set_icon_name("window-close-symbolic")  # no trash can: no file is deleted
         icon.set_valign(Gtk.Align.CENTER)
         running = any(key in self.running for key in keys)
-        icon.set_sensitive(not running and not self.pending[0])
+        icon.set_sensitive(not running and not self.pending[0] and self.tuning not in keys)
         what = "this engine" if category else "this launcher"
         icon.set_tooltip_text(f"Stop the model before removing {what}" if running else
                               f"Remove {what} from the app. Nothing is deleted from disk.")
@@ -2440,53 +2538,394 @@ class EngineApp(Gtk.Application):
         slider.connect("value-changed", moved)
         return side
 
-    def edit_name(self, key, heading):
-        """Write a name in the place of the old one: Enter or a click elsewhere keeps it, Escape does not."""
+    def remember_length(self, key, tokens):
+        """Keep the context length that a script chose itself, to show it while the engine is stopped."""
+        if tokens and key not in self.lengths and self.seen.get(key) != tokens:
+            self.seen = {**self.seen, key: tokens}
+            try:
+                write_json(SEEN_FILE, self.seen)
+            except OSError:
+                pass  # only a convenience
+
+    def current_length(self, key, own):
+        """The context length that applies to a launcher, or 0 if nothing tells. own: the lengths its script can choose itself."""
+        if key in self.lengths:
+            return self.lengths[key]
+        if item := self.running.get(key):
+            if tokens := self.contexts.get((key, item.pid)) or engine_process.context((item.pid, *item.pids)):
+                return tokens
+        if len(own) == 1:
+            return own[0]
+        seen = self.seen.get(key, 0)
+        return seen if not own or seen in own else 0  # the script may have changed since
+
+    edit_window = None
+
+    def edit_launcher(self, key, heading):
+        """A small window on the card for the name and the context length. Enter or Save keeps them, Escape or a click elsewhere does not."""
         if self.editing:
             return
-        before = profile(key)[0]
-        entry = Gtk.Entry(text=before, max_length=LONGEST_NAME, hexpand=True, width_chars=12)
-        self.editing = entry
-        entry.set_placeholder_text(guessed_profile(key)[0])
-        entry.set_tooltip_text("Enter saves, Escape cancels. Leave it empty for the name the app finds itself.")
+        before, (variable, own) = profile(key)[0], context_setting(key)
+        window = self.edit_window
+        if not window:
+            # One for all cards, which stays: GTK crashes if the pointer was over a window that is removed when a card is drawn again.
+            window = self.edit_window = Gtk.Popover(position=Gtk.PositionType.BOTTOM)
+            window.add_css_class("panel")
+            window.set_parent(self.panel)
+        self.editing = window  # nothing is drawn again meanwhile
+        content = box(True, 8, 10)
+        content.set_size_request(300, -1)
+        window.set_child(content)
+        content.append(label("Name", "subtle"))
+        entry = Gtk.Entry(text=before, max_length=LONGEST_NAME, placeholder_text=guessed_profile(key)[0])
+        entry.set_tooltip_text("Leave it empty for the name the app finds itself.")
         entry.update_property([Gtk.AccessibleProperty.LABEL], ["Name"])
-        entry.add_css_class("name")
-        clear(heading)
-        heading.append(entry)
+        content.append(entry)
+        content.append(label("Context length in tokens", "subtle"))
+        now = self.current_length(key, own) if variable or key not in self.lengths else next(iter(own), 0)
+        shown = f"{now:,}" if now else ""
+        length = Gtk.Entry(text=shown,
+                           placeholder_text=("Script's own: " + " or ".join(f"{n:,}" for n in own)) if own else "Chosen by the engine", sensitive=bool(variable))
+        length.update_property([Gtk.AccessibleProperty.LABEL], ["Context length in tokens"])
+        content.append(length)
 
-        def redraw():
-            self.refresh(force=True)
-            if self.busy:  # then refresh() does nothing
-                self.render()
-            return False
+        def note(text, classes="subtle"):
+            item = label(text, classes)
+            item.set_wrap(True)
+            item.set_wrap_mode(2)
+            item.set_max_width_chars(40)
+            content.append(item)
+            return item
+        note("A longer context needs more graphics memory. Clear the field to let the script decide. A change counts from the next start on." if variable else
+             (f"The script sets it itself. To choose it here, write ${{TOKENBURNER_CTX:-{own[0]}}} there instead of the number." if own else
+              "The app cannot tell how this script sets it. To choose it here, use ${TOKENBURNER_CTX:-32768} in the script, after the engine's option."))
+        error = note("", "accent")
+        error.set_visible(False)
 
-        def finish(save):
-            if self.editing is not entry:  # a closed field may still lose the focus later
-                return
-            self.editing = None
-            text = entry.get_text()
-            if save and tidy_name(text) != before:
-                try:
-                    save_name(key, text)
+        def save():
+            try:
+                tokens = context_length(length.get_text()) if variable and length.get_text() != shown else self.lengths.get(key, 0)
+                told = []
+                if tidy_name(entry.get_text()) != before:
+                    save_name(key, entry.get_text())
                     same = [k for k in IMPORTS if k != key and family(k) == family(key) and profile(k)[0] == profile(key)[0]]
-                    self.status.set_text(f"The name is now {profile(key)[0]}." + (" Another launcher here has the same name." if same else ""))
-                except OSError as exc:
-                    self.status.set_text(f"Could not save the name: {exc}")
-            GLib.idle_add(redraw)
+                    told.append(f"The name is now {profile(key)[0]}." + (" Another launcher here has the same name." if same else ""))
+                if tokens != self.lengths.get(key, 0):
+                    changed = {**self.lengths, key: tokens}
+                    if not tokens:
+                        del changed[key]
+                    write_json(CONTEXT_FILE, changed)
+                    self.lengths = changed
+                    told.append(("The script decides the context length again" if not tokens else f"The context length is {tokens:,} tokens")
+                                + " from the next start on." + (" Stop and start the model to change it now." if key in self.running else ""))
+                if told:
+                    self.status.set_text(" ".join(told))
+            except (OSError, ValueError) as exc:
+                error.set_text(str(exc) if isinstance(exc, ValueError) else f"Could not save: {exc}")
+                error.set_visible(True)
+                return
+            window.popdown()
+        keep = button("Save", save, "go")
+        keep.set_halign(Gtk.Align.END)
+        content.append(keep)
+        for field in entry, length:
+            field.connect("activate", lambda _: save())
 
-        def pressed(_, value, *__):
-            if value == Gdk.KEY_Escape:
-                finish(False)
-            return value == Gdk.KEY_Escape
-        keys = Gtk.EventControllerKey()
-        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-        keys.connect("key-pressed", pressed)
-        entry.add_controller(keys)
-        focus = Gtk.EventControllerFocus()
-        focus.connect("leave", lambda _: finish(True))
-        entry.add_controller(focus)
-        entry.connect("activate", lambda _: finish(True))
+        def closed(_):
+            window.disconnect(ending)
+            self.editing = None
+
+            def redraw():
+                self.refresh(force=True)
+                if self.busy:  # then refresh() does nothing
+                    self.render()
+                return False
+            GLib.idle_add(redraw)
+        ending = window.connect("closed", closed)
+        found, place = heading.compute_bounds(self.panel)
+        if found:
+            spot = Gdk.Rectangle()
+            spot.x, spot.y = int(place.get_x()), int(place.get_y())
+            spot.width, spot.height = int(place.get_width()), int(place.get_height())
+            window.set_pointing_to(spot)
+        window.popup()
         entry.grab_focus()  # selects the old name
+
+    def tune_state(self, key):
+        """"now", "waiting" for one that was interrupted, "tuned", "changed" since it was tuned, or "" """
+        if key == self.tuning:
+            return "now"
+        if self.tunings.get(key, {}).get("status") == "running":
+            return "waiting"
+        if key not in self.tuned:
+            return ""
+        return "tuned" if self.tuned[key].get("fingerprint") == self.fingerprints.get(key) else "changed"
+
+    def tune_button(self, key, name):
+        """The gauge beside a launcher's name: whether it is tuned, and the way to do it."""
+        state = self.tune_state(key)
+        gauge = button("", lambda: self.show_tuning(key), "quiet icon rename")
+        sign = Gtk.Image.new_from_file(str(APP_DIR / f"icons/{'tuned' if state == 'tuned' else 'tune' if not state else 'tune-again'}.svg"))
+        sign.set_pixel_size(16)
+        gauge.set_child(sign)
+        text = {"now": "Tuning now", "waiting": "Tuning was interrupted. Click to go on.", "": "Tune: find the fastest settings for this model",
+                "tuned": "Tuned" + (f" on {self.tuned[key].get('date', '')}. {engine_tune.headline(self.tuned[key])}" if state == "tuned" else ""),
+                "changed": "The script, the engine or the model changed since this was tuned, so it starts with its usual settings. Click to tune it again."}[state]
+        gauge.set_tooltip_text(text)
+        gauge.update_property([Gtk.AccessibleProperty.LABEL], [f"{text}: {name}"])
+        gauge.set_sensitive(available(key) and not self.pending[0] and (not self.tuning or key == self.tuning))
+        return gauge
+
+    def show_tuning(self, key):
+        state = self.tune_state(key)
+        if state == "now":
+            self.stop_tuning()
+        elif state == "waiting":
+            self.offer_to_go_on(key)
+        elif state == "tuned":
+            self.show_tuned(key)
+        else:
+            self.offer_tuning(key)
+
+    def tuning_plan(self, key):
+        """What engine_tune.py needs to know about a launcher."""
+        cards, _ = gpu_layout(key)
+        kind = engine_kind(key)
+        before = next(iter(self.running), "")
+        item = self.running.get(key)
+        known = self.contexts.get((key, item.pid)) if item else 0
+        own = context_setting(key)[1]
+        return {"launcher": key, "name": describe(key), "kind": kind, "port": engine_process.launcher_port(key, MODELS),
+                "context": self.lengths.get(key) or known or min(own, default=0), "env": self.environment(key, tuned=False),
+                "candidates": engine_tune.candidates(kind, cards, code_of(key)), "fingerprint": fingerprint(key), "tuned_file": str(TUNED_FILE),
+                "stop": list(self.running), "restore": before and {"launcher": before, "name": describe(before), "env": self.environment(before)} or None}
+
+    def offer_tuning(self, key):
+        """Say what tuning does before it starts."""
+        if self.tuning or self.pending[0]:
+            self.status.set_text(BUSY_TUNING if self.tuning else "An engine is starting. Wait until it runs.")
+            return
+        plan = self.tuning_plan(key)
+        tests = min(engine_tune.MOST_TESTS, len(plan["candidates"]))
+        if not tests:
+            self.ask(f"{profile(key)[0]} cannot be tuned yet", "The app found no setting that it can change from outside.\n\n" + (
+                "This vLLM script does not pass options on. Write ${TOKENBURNER_OPTIONS:-} at the end of its vllm serve line, then try again."
+                if plan["kind"] == "vllm" else "Either the script sets all of them itself, or the app does not know this engine. It knows Pyroclast, llama.cpp and vLLM."),
+                "Close", None)
+            return
+        starts = tests + 3 + (plan["kind"] == "pyroclast")
+        several = gpu_layout(key)[0] > 1
+        dialog, content, _ = self.form(f"Tune {profile(key)[0]}?", "Start tuning")
+        dialog.set_default_size(600, -1)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+
+        def part(title, *lines):
+            area = box(True, 4)
+            area.append(label(title, "strong"))
+            for line in lines:
+                item = label(line, "subtle")
+                item.set_wrap(True)
+                item.set_wrap_mode(2)
+                item.set_max_width_chars(74)
+                area.append(item)
+            content.append(area)
+        part("What it does",
+             f"Finds the settings with which this model reads prompts (prefill) and writes answers (decode) fastest on your {'cards' if several else 'card'}. "
+             f"It tries up to {tests} changes, one at a time. Your model sees every result and proposes the next test; the measurements decide what is kept.",
+             "It also times each step of prefill and decode, to show where cards wait for each other or work in sequence." if plan["kind"] == "pyroclast" else
+             "This engine does not tell how long its single steps take, so only its speed and the activity of the graphics cards are measured.")
+        part("How long it takes", f"The engine starts up to {starts} times. At 1 to 3 minutes each, that is {starts} to {3 * starts} minutes. "
+             "A model that loads slowly takes longer.")
+        part("What happens meanwhile",
+             *(["This stops first:\n" + self.stopping_text(self.running)] if self.running else []),
+             "No model is available for chats, and idle protection is paused. Do not use the graphics cards for anything else, or the results are wrong.",
+             "The work runs in a terminal window. You can close this app, and after a restart of the computer tuning can go on where it was.")
+        part("At the end", "The tuned model starts, and you see its speed before and after. Your script is not changed.")
+
+        def response(_, result):
+            dialog.destroy()
+            if result == Gtk.ResponseType.OK:
+                self.start_tuning(key, plan)
+        dialog.connect("response", response)
+        dialog.present()
+
+    def start_tuning(self, key, plan):
+        busy = [name for name, item in self.running.items() if (watch := self.watches.get((name, item.pid))) and (found := watch.look())
+                and found.busy + found.waiting]
+        if busy:
+            self.status.set_text(f"{profile(busy[0])[0]} is answering a chat. Start tuning when it is done.")
+            return
+        try:
+            self.run_tuning(engine_tune.begin(TUNING, plan))
+        except OSError as exc:
+            engine_tune.state_file(TUNING, key).unlink(missing_ok=True)
+            self.status.set_text(f"Tuning did not start: {exc}")
+
+    def run_tuning(self, path):
+        (path.parent / "cancel").unlink(missing_ok=True)
+        subprocess.Popen(engine_process.in_terminal(shutil.which, "Tokenburner is tuning", APP_DIR,
+                                                    [sys.executable, str(APP_DIR / "engine_tune.py"), "run", str(path)]), cwd=APP_DIR, start_new_session=True)
+        self.status.set_text("Tuning starts in its own terminal…")
+        self.tuning_until = time.monotonic() + 15  # it needs a moment to take its lock
+        self.refresh(force=True)
+
+    tuning_until = 0
+
+    def watch_tuning(self):
+        """See how a tuning gets on, and show how it ended."""
+        if (now := stamp(TUNED_FILE)) != self.tuned_stamp:
+            self.tuned, self.tuned_stamp = engine_tune.load_tuned(TUNED_FILE), now
+            self.read = 0, None, None, None
+        states = engine_tune.states(TUNING)
+        self.tunings = {key: state for key, state in states.items() if key in IMPORTS and (state.get("status") == "running" or not state.get("seen"))}
+        at_work = next((key for key, state in self.tunings.items() if state.get("status") == "running"), "")
+        working = at_work and (engine_tune.alive(TUNING) or time.monotonic() < self.tuning_until)
+        if working:
+            latest = max((key for key, state in self.tunings.items() if state.get("status") == "running"), key=lambda key: self.tunings[key].get("at", 0))
+            self.tuning = latest
+            self.status.set_text(f"Tuning {profile(latest)[0]}  ·  {self.tunings[latest].get('step', '')}")
+            return
+        if self.tuning:
+            self.status.set_text("")
+        self.tuning = ""
+        if self.editing or any(isinstance(w, Gtk.Dialog) and w.get_visible() for w in Gtk.Window.list_toplevels()):
+            return
+        for key, state in self.tunings.items():
+            if state.get("status") != "running":
+                try:
+                    engine_tune.write_json(engine_tune.state_file(TUNING, key), {**state, "seen": True})
+                except OSError:
+                    pass
+                del self.tunings[key]
+                GLib.idle_add(self.tuning_ended, key, state)
+                break  # one window at a time
+
+    def tuning_ended(self, key, state):
+        name = profile(key)[0]
+        if state["status"] == "done" and key in self.tuned:
+            self.show_tuned(key, finished=True)
+            note = f"{name} is tuned", engine_tune.headline(self.tuned[key])
+        else:
+            title = f"Tuning {name} was stopped" if state["status"] == "cancelled" else f"{name} was not tuned"
+            self.ask(title, str(state.get("step", "")) + f"\n\nThe logs are in {engine_tune.state_file(TUNING, key).parent}", "Close", None)
+            note = title, str(state.get("step", ""))
+        if not self.window.is_active():
+            notice = Gio.Notification.new(note[0])
+            notice.set_body(note[1])
+            self.send_notification("tuning", notice)
+        return False
+
+    def show_tuned(self, key, finished=False):
+        """Speed before and after, what was changed, and where the time goes."""
+        entry, name = self.tuned[key], profile(key)[0]
+        before, after = entry["before"], entry["after"]
+        title = f"{name} is tuned"
+        dialog = Gtk.Dialog(transient_for=self.window, modal=True, title=title, default_width=600)
+        dialog.add_css_class("panel")
+        content = box(True, 14, 20)
+        dialog.get_content_area().append(content)
+        content.append(label(title, "strong"))
+
+        def note(text, classes="subtle"):
+            item = label(text, classes)
+            item.set_wrap(True)
+            item.set_wrap_mode(2)
+            item.set_max_width_chars(74)
+            return item
+        content.append(note(("Tuning is done. " + ("The tuned model is running. " if key in self.running else "") if finished else f"Tuned on {entry.get('date', '')}. ")
+                            + ("" if after else engine_tune.headline(entry)), ""))
+        grid = Gtk.Grid(column_spacing=28, row_spacing=8)
+        for column, text in enumerate(("", "Before", "After", "Change") if after else ("", "Speed")):
+            grid.attach(label(text, "subtle"), column, 0, 1, 1)
+        rows = [(f"Prefill, {int(n) // 1024}K prompt", n) for n in before["prefill"]] + [("Decode", "")]
+        for row, (text, size) in enumerate(rows, 1):
+            old = before["prefill"][size] if size else before["decode"]
+            new = after and (after["prefill"].get(size) if size else after["decode"])
+            cells = [(text, ""), (f"{old:,.0f} tok/s", "metric")]
+            if new:
+                cells += [(f"{new:,.0f} tok/s", "metric"), (f"{new / old - 1:+.1%}", "metric good" if new > old else "metric")]
+            for column, (value, classes) in enumerate(cells):
+                item = label(value, classes)
+                item.set_xalign(1 if column else 0)
+                grid.attach(item, column, row, 1, 1)
+        content.append(grid)
+        if entry["settings"]:
+            content.append(note("Changed: " + ", ".join(f"{k}={v}" for k, v in entry["settings"].items()) + ". The app sets this at every start from here; your script is as it was."))
+        details = box(True, 6)
+        for line in [*entry.get("findings", ()), *entry.get("route", ())]:
+            details.append(note(line))
+        if details.get_first_child():
+            scroll = Gtk.ScrolledWindow(max_content_height=220, propagate_natural_height=True)
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            scroll.set_child(details)
+            more = Gtk.Expander(label="Where the time goes", child=scroll, expanded=not finished)
+            content.append(more)
+        if not finished:
+            dialog.add_button("Forget tuning", Gtk.ResponseType.REJECT)
+            dialog.add_button("Tune again…", Gtk.ResponseType.APPLY)
+        dialog.add_button("Close", Gtk.ResponseType.CLOSE).add_css_class("suggested-action")
+        dialog.set_default_response(Gtk.ResponseType.CLOSE)
+
+        def response(_, result):
+            dialog.destroy()
+            if result == Gtk.ResponseType.APPLY:
+                self.offer_tuning(key)
+            elif result == Gtk.ResponseType.REJECT:
+                try:
+                    write_json(TUNED_FILE, {k: v for k, v in self.tuned.items() if k != key})
+                except OSError as exc:
+                    self.status.set_text(f"Could not forget it: {exc}")
+                    return
+                self.refresh(force=True)
+                self.status.set_text(f"{name} uses its usual settings from its next start on.")
+        dialog.connect("response", response)
+        dialog.present()
+
+    def stop_tuning(self):
+        key = self.tuning
+        state = self.tunings.get(key, {})
+
+        def confirm():
+            try:
+                (engine_tune.state_file(TUNING, key).parent / "cancel").touch()
+                self.status.set_text("Stopping the tuning…")
+            except OSError as exc:
+                self.status.set_text(f"Could not stop the tuning: {exc}")
+        self.ask("Stop tuning?", f"{profile(key)[0]}\n{state.get('step', '')}\n\nThe results so far are lost. What ran before starts again with its old settings.",
+                 "Stop tuning", confirm, "destructive-action")
+
+    def offer_to_go_on(self, key):
+        """A tuning whose process is gone, for example because the computer was restarted."""
+        state = self.tunings[key]
+        done = sum(item.get("kind") == "trial" for item in state.get("starts", ()))
+        dialog, content, error = self.form(f"Go on tuning {profile(key)[0]}?", "Go on")
+        text = label(f"Tuning was interrupted after {done} test{'s' if done != 1 else ''}. It can go on from there. "
+                     "The engine is restarted for every test, as before." + (f"\n\nThis stops:\n{self.stopping_text(self.running)}" if self.running else ""), "subtle")
+        text.set_wrap(True)
+        text.set_max_width_chars(56)
+        content.append(text)
+        content.append(error)
+        dialog.add_button("Discard", Gtk.ResponseType.REJECT)
+        path = engine_tune.state_file(TUNING, key)
+
+        def response(_, result):
+            try:
+                if result == Gtk.ResponseType.OK:
+                    if state["spec"]["fingerprint"] != fingerprint(key):
+                        error.set_text("The script, the engine or the model changed meanwhile, so the results no longer fit. Discard them and tune again.")
+                        return
+                    plan = {**state["spec"], "stop": list(self.running)}
+                    engine_tune.write_json(path, {**state, "spec": plan})
+                    self.run_tuning(path)
+                elif result == Gtk.ResponseType.REJECT:
+                    path.unlink(missing_ok=True)
+                    self.refresh(force=True)
+            except OSError as exc:
+                error.set_text(str(exc))
+                return
+            dialog.destroy()
+        dialog.connect("response", response)
+        dialog.present()
 
     def choose_slots(self, key, n):
         self.slots[key] = n
@@ -2528,207 +2967,435 @@ class EngineApp(Gtk.Application):
                      "Import", lambda: self.add_launcher(path, import_target(path, page)))
         chooser.open(self.window, None, chosen)
 
-    def create_launcher(self, page):
-        """Write a launcher: by the app for llama.cpp and vLLM, with the help of a running model for other engines."""
-        dialog, content, error = self.form(f"Create a launcher for {page}", "Create")
-        dialog.set_default_size(680, -1)
-        dialog.get_widget_for_response(Gtk.ResponseType.OK).remove_css_class("suggested-action")
-        dialog.add_button("Create and start", Gtk.ResponseType.APPLY).add_css_class("suggested-action")
-        dialog.set_default_response(Gtk.ResponseType.APPLY)
-        for result in Gtk.ResponseType.OK, Gtk.ResponseType.APPLY:
-            dialog.set_response_sensitive(result, False)
-        keys = [key for key in sorted(IMPORTS) if family(key) == page]
-        folders = [folder for _, folder in category_folders(page, keys) if folder.is_dir()]
+    def create_launcher(self, page, welcome=""):
+        """Write a launcher and start it, in four steps: the model, safe values, the port, and a last look.
+
+        welcome: what to say first, to somebody who sees this right after the first engine was built.
+        """
+        titles = "Choose your model", "Launch parameters", "Choose the port", "Final review"
+        dialog, content, error = self.form(f"Create a launcher for {page}", "Continue")
+        dialog.set_default_size(600, -1)
+        following = dialog.get_widget_for_response(Gtk.ResponseType.OK)
+        following.add_css_class("go")
+        back = dialog.add_button("Back", Gtk.ResponseType.REJECT)
+        back.insert_before(following.get_parent(), following)
+        folders = [folder for _, folder in category_folders(page, [key for key in sorted(IMPORTS) if family(key) == page]) if folder.is_dir()]
+        folder = folders[0] if folders else Path.home()
         repo = CATEGORIES[page].get("repo", "")
-        cards = [usage[1] for _, read in [*amd_gpus(), *NvidiaGpus().readers()] if (usage := read())]
-        closed, chats, helpers, models, known = [], [], [], [], [None, 0]  # known: the Server and the port
+        meters = [read for _, read in [*amd_gpus(), *NvidiaGpus().readers()]]
+        cards = [usage[1] for read in meters if (usage := read())]
+        closed, chats, models, programs, known = [], [], [], [], [None]  # models: the chosen one; known: the Server
+        now = [0]  # the step
 
         def note(text="", classes="subtle"):
             item = label(text, classes)
             item.set_wrap(True)
             item.set_wrap_mode(2)
+            item.set_width_chars(56)  # GTK makes the window as high as the narrowest text needs
             item.set_max_width_chars(74)
             return item
-        content.append(label("Model", "subtle"))
-        line = box(gap=8)
-        picker = Gtk.DropDown(hexpand=True, enable_search=True, sensitive=False,
-                              expression=Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
-        picker.set_search_match_mode(Gtk.StringFilterMatchMode.SUBSTRING)
-        picker.update_property([Gtk.AccessibleProperty.LABEL], ["Model"])
-        line.append(picker)
-        about = note("Looking for models on this computer…")
-        site = button("Find a model on Hugging Face", lambda: self.open_page(MODELS_PAGE.format("safetensors" if known[0].kind == "vllm" else "gguf")), "quiet")
-        site.set_halign(Gtk.Align.START)
-        site.set_visible(False)
+
+        def field(area, title, widget, text):
+            area.append(label(title, ""))
+            widget.set_halign(Gtk.Align.START)
+            widget.update_property([Gtk.AccessibleProperty.LABEL], [title])
+            area.append(widget)
+            area.append(item := note(text))
+            return item
+        heading = label("", "strong")
+        content.append(heading)
+        steps = [box(True, 8) for _ in titles]
+        for step in steps:
+            content.append(step)
+        content.append(error)
+        remedy = button("", lambda: other_port())  # shown with an error about the port
+        remedy.set_halign(Gtk.Align.START)
+        remedy.set_visible(False)
+        content.append(remedy)
+
+        # Step 1: the model
+        about = note()
+        if welcome:
+            steps[0].append(note(welcome, ""))
+        steps[0].append(about)
 
         def choose():
-            chooser = Gtk.FileDialog(title="Choose a model")
+            chooser = Gtk.FileDialog(title="Choose your model", accept_label="Choose")
+            names = Gtk.FileFilter()
+            names.set_name("Models (.gguf, .safetensors)")
+            for ending in "gguf", "safetensors":
+                names.add_suffix(ending)
+            filters = Gio.ListStore.new(Gtk.FileFilter)
+            filters.append(names)
+            chooser.set_filters(filters)
+            place = Path(models[0].path).parent if models else MODELS
+            chooser.set_initial_folder(Gio.File.new_for_path(str(place if place.is_dir() else Path.home())))
 
-            def chosen(source, result):
+            def chosen(_, result):
                 try:
-                    path = (source.select_folder_finish if known[0].kind == "vllm" else source.open_finish)(result).get_path()
+                    path = chooser.open_finish(result).get_path()
+                    if closed:
+                        return
+                    if not path:
+                        raise ValueError("Choose a file that is on this computer.")
+                    models[:] = [engine_launch.chosen_model(path, known[0].kind if known[0] else "")]
+                    error.set_text("")
                 except GLib.Error as exc:
-                    if not exc.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
-                        error.set_text(str(exc))
+                    if not closed and not exc.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
+                        error.set_text(exc.message)
                     return
-                model = engine_launch.model_at(path) if path else None
-                if not model:
-                    error.set_text("Choose a folder with config.json and safetensors files." if known[0].kind == "vllm" else
-                                   "Choose a complete .gguf file. A model in parts needs all of them.")
+                except ValueError as exc:
+                    error.set_text(str(exc))
                     return
-                error.set_text("")
-                if model not in models:
-                    models.append(model)
-                show_models(models.index(model))
-            if known[0].kind == "vllm":
-                chooser.select_folder(dialog, None, chosen)
-            else:
-                chooser.open(dialog, None, chosen)
-        other = button("Choose a file…", choose)
-        other.set_sensitive(False)
-        line.append(other)
-        for item in line, about, site:
-            content.append(item)
-        content.append(label("Launcher script", "subtle"))
+                changed()
+            chooser.open(dialog, None, chosen)
+        line = box(gap=8)
+        pick = button("Choose model…", choose, "go")
+        site = button("No model yet? Find one on Hugging Face", lambda: self.open_page(
+            MODELS_PAGE.format("safetensors" if known[0] and known[0].kind == "vllm" else "gguf")), "quiet")
+        for item in pick, site:
+            line.append(item)
+        steps[0].append(line)
+
+        # Step 2: how it starts
+        values, own = box(True, 8), box(True, 8)  # for an engine the app knows, and for another
+        steps[1].append(values)
+        steps[1].append(own)
+        values.append(note("These values are low on purpose, so that the model starts. Raise them in Tokenburner once you have seen it run."))
+        length = Gtk.Entry(activates_default=True, width_chars=14)
+        field(values, "Context length in tokens", length, "The longest chat, with everything the model reads and writes. More needs more graphics memory. The pencil on the launcher's card changes it later.")
+        slots = Gtk.SpinButton.new_with_range(1, MOST_SLOTS, 1)
+        slots.set_activates_default(True)
+        field(values, "Chats at once", slots, "Several chats share the memory for the context, and each one gets slower.")
+        counts = [n for n in (1, 2, 4, 8) if n <= max(len(cards), 1)]
+        split = Gtk.DropDown.new_from_strings([str(n) for n in counts])
+        several = box(True, 8)
+        field(several, "Graphics cards", split, "How many cards the model is split over. One is the simplest, if the model fits on it.")
+        values.append(several)
+        placing = note()
+        values.append(placing)
+        own.append(unsure := note())
         editor = Gtk.TextView(monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=10, bottom_margin=10, left_margin=10,
-                              right_margin=10, accepts_tab=False, sensitive=False)
-        editor.update_property([Gtk.AccessibleProperty.LABEL], ["Launcher script"])
-        scroll = style(Gtk.ScrolledWindow(min_content_height=170, max_content_height=300, propagate_natural_height=True), "surface")
+                              right_margin=10, accepts_tab=False)
+        editor.update_property([Gtk.AccessibleProperty.LABEL], ["Command that starts the engine"])
+        scroll = style(Gtk.ScrolledWindow(min_content_height=90, max_content_height=200, propagate_natural_height=True), "surface")
         scroll.set_child(editor)
-        content.append(scroll)
-        origin = note()
-        content.append(origin)
-        write = button("", lambda: ask(), "go")
-        write.set_halign(Gtk.Align.START)
+        own.append(scroll)
+        own.append(note('Write "$MODEL" where the engine expects the model and "$PORT" where it expects the port. The app fills them in.'))
+        aid = box(gap=8)
+        write = button("", lambda: ask(), "quiet")
         write.set_visible(False)
-        aid = box(True, 8)
-        content.append(aid)
-        content.append(write)
-        content.append(error)
+        aid.append(write)
+        own.append(aid)
 
-        def model():
-            index = picker.get_selected()
-            return models[index] if index < len(models) else None
+        def caution(area):
+            """A warning about the memory, with a way out. Returns what updates it."""
+            text, less = note("", "accent"), button("", lambda: use_less())
+            less.set_halign(Gtk.Align.START)
+            area.append(text)
+            area.append(less)
 
-        def show_text(text):
-            editor.get_buffer().set_text(text)
+            def update():
+                why, tokens = memory()
+                text.set_text(why)
+                text.set_visible(bool(why))
+                less.set_label(f"Use {tokens:,} tokens")
+                less.set_visible(bool(tokens))
+                fit()
+            return update
+        warn = caution(steps[1])
 
-        def show_models(index=0):
-            names = [f"{item.name()}  ·  {item.size / 2**30:.1f} GiB" for item in models]
-            picker.set_model(Gtk.StringList.new([f"{name}  ·  {Path(item.path).parent.name}" if names.count(name) > 1 else name
-                                                 for name, item in zip(names, models)]))
-            picker.set_sensitive(bool(models))
-            picker.set_selected(index)
-            changed()
+        # Step 3: the port
+        port = Gtk.SpinButton.new_with_range(1024, 65535, 1)
+        port.set_activates_default(True)
+        where = field(steps[2], "Port", port, "")
 
-        def changed(*_):
-            if closed or not known[0]:
-                return
+        # Step 4: a last look
+        grid = Gtk.Grid(column_spacing=18, row_spacing=6)
+        steps[3].append(grid)
+        warn_last = caution(steps[3])
+        text = Gtk.TextView(monospace=True, editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=10, bottom_margin=10,
+                            left_margin=10, right_margin=10)
+        text.update_property([Gtk.AccessibleProperty.LABEL], ["Launcher script"])
+        shown = style(Gtk.ScrolledWindow(min_content_height=150, max_content_height=200, propagate_natural_height=True), "surface")
+        shown.set_child(text)
+        steps[3].append(more := Gtk.Expander(label="Show the script", child=shown))
+        steps[3].append(outcome := note())
+        steps[3].append(label("To change the script later, ask your model", "strong"))
+        steps[3].append(later := note())
+        later.set_selectable(True)
+
+        def fit(*_):
+            """Make the window as high as what it shows now."""
+            def resize():
+                if not closed:
+                    dialog.set_default_size(600, dialog.measure(Gtk.Orientation.VERTICAL, 600)[1])
+                return False
+            GLib.idle_add(resize)
+            GLib.timeout_add(80, resize)  # new text has its final size only after it was drawn
+        more.connect("notify::expanded", fit)
+
+        def helper():
+            """(name, address) of a model that runs and can look in the engine's guide, or None"""
+            return next(((profile(key)[0], item.port) for key, item in self.running.items() if item.port),
+                        (str(self.manual), self.manual) if self.manual and not IMPORTS else None)
+
+        def command():
+            return editor.get_buffer().props.text
+
+        def layers():
+            return 0 if cards and models[0].size > .85 * sum(cards) else 999
+
+        def cards_used():
+            return counts[split.get_selected()] if known[0].kind == "vllm" else 1
+
+        def memory():
+            """(what speaks against these values, a shorter context that should do)"""
+            try:
+                tokens = context_length(length.get_text()) if known[0].kind else 0
+            except ValueError:
+                return "", 0
+            usage, ram = [found for read in meters if (found := read())], memory_usage() or (0, 0)
+            total = [found[1] for found in usage], ram[1]
+            # What runs now stops first. Its share is not known, so then only the size of the memory counts.
+            free = total if self.running else ([found[1] - found[0] for found in usage], ram[1] - ram[0])
+            return engine_launch.memory_problem(known[0], models[0], tokens, free, total, cards_used(), layers())
+
+        def use_less():
+            if tokens := memory()[1]:
+                length.set_text(f"{tokens:,}")  # this updates the warning
+                if now[0] == len(titles) - 1:
+                    review()
+
+        def check_memory(*_):
+            error.set_text("")
+            if models and known[0]:
+                warn()
+        length.connect("changed", check_memory)
+        split.connect("notify::selected", check_memory)
+
+        def script():
+            return engine_launch.script(page, folder, known[0], models[0], port.get_value_as_int(), context_length(length.get_text()),
+                                        slots.get_value_as_int(), cards_used(), layers(), command())
+
+        def changed():
+            """Show the chosen model, and set the safe values for it."""
             for chat in chats:
                 chat.cancel()
-            chosen = model()
-            for result in Gtk.ResponseType.OK, Gtk.ResponseType.APPLY:
-                dialog.set_response_sensitive(result, bool(chosen))
-            editor.set_sensitive(bool(chosen))
+            chosen = models[0] if models else None
+            if chosen and known[0]:  # the engine was not known yet when the file was chosen
+                try:
+                    engine_launch.chosen_model(chosen.path, known[0].kind)
+                except ValueError as exc:
+                    error.set_text(str(exc))
+                    models.clear()
+                    chosen = None
             site.set_visible(not chosen)
-            if not chosen:
-                about.set_text("No model found for this engine. Download one" + (
-                    ", a folder with safetensors files," if known[0].kind == "vllm" else " as a .gguf file") + " and choose it here.")
-                return
-            about.set_text(chosen.path.replace(str(Path.home()), "~") + (
-                f"\nIt is larger than the memory of your graphics cards ({sum(cards) / 2**30:.0f} GiB), so it may be slow or not start."
-                if cards and chosen.size > sum(cards) else ""))
-            show_text(engine_launch.script(page, folders[0] if folders else Path.home(), known[0], chosen, known[1], cards))
-            origin.remove_css_class("accent")
-            origin.set_text(f"Written by the app: port {known[1]}, one chat at a time, only for programs on this computer. You can change it here."
-                            if known[0].kind else f"The app does not know how {page} is started. A running model can look in the engine's guide, "
-                            "or add the command yourself.")
-            write.set_visible(bool(helpers))
+            pick.set_label("Choose another…" if chosen else "Choose model…")
+            (pick.remove_css_class if chosen else pick.add_css_class)("go")
+            about.set_text("Show the app where the model is on your disk: a .gguf file, or any .safetensors file in the model's folder. "
+                           "If it has several parts, choose any of them." if not chosen else
+                           f"{chosen.name()}  ·  {chosen.size / 2**30:.1f} GiB\n{chosen.path.replace(str(Path.home()), '~')}" + (
+                               f"\nIt is larger than the memory of your graphics cards ({sum(cards) / 2**30:.0f} GiB), so it may be slow or not start."
+                               if cards and chosen.size > sum(cards) else ""))
+            if chosen and known[0]:
+                length.set_text(f"{engine_launch.safe_context(chosen):,}")
+                slots.set_value(1)
+                split.set_selected(counts.index(min(engine_launch.safe_cards(chosen, cards), counts[-1])))
+                placing.set_text({"pyroclast": f"Graphics card: {page} chooses the largest one.",
+                                  "llama": f"Graphics cards: {page} chooses how much of the model fits on them." if known[0].fits else
+                                  "The whole model goes on the graphics cards." if layers() else
+                                  "The model is too large for the graphics cards, so it runs on the processor."}.get(known[0].kind, ""))
+                placing.set_visible(bool(placing.get_text()))
+                if known[0].kind and (less := memory()[1]):
+                    length.set_text(f"{less:,}")
+                check_memory()
+            show()
+
+        def show(step=None):
+            if step is not None:
+                now[0] = step
+                error.set_text("")
+                remedy.set_visible(False)
+            heading.set_text(f"Step {now[0] + 1} of {len(titles)}: {titles[now[0]]}")
+            for index, area in enumerate(steps):
+                area.set_visible(index == now[0])
+            last = now[0] == len(titles) - 1
+            back.set_visible(0 < now[0] < len(titles) - 1)  # the last page has a way back at every line
+            following.set_label("Create Launcher and Start Model" if last else "Final Review" if now[0] == len(titles) - 2 else "Continue")
+            dialog.set_response_sensitive(Gtk.ResponseType.OK, bool(models and known[0]))
+            if last:
+                review()
+            fit()
+            if now[0] == 1:
+                (length if known[0].kind else editor).grab_focus()
+            elif now[0] == 2:
+                port.grab_focus()
+            elif last:
+                following.grab_focus()
+
+        def review():
+            while item := grid.get_first_child():
+                grid.remove(item)
+            chosen = models[0]
+            file = str(next(path for path in engine_launch.new_files(new_launcher_place(), page, chosen) if not path.exists())).replace(str(Path.home()), "~")
+            rows = [("Engine", page, None), ("Model", f"{chosen.name()}  ·  {chosen.size / 2**30:.1f} GiB\n{chosen.path.replace(str(Path.home()), '~')}", 0)]
+            if known[0].kind:
+                rows += [("Context length", f"{context_length(length.get_text()):,} tokens", 1), ("Chats at once", str(slots.get_value_as_int()), 1)]
+                if several.get_visible():
+                    rows.append(("Graphics cards", str(counts[split.get_selected()]), 1))
+            else:
+                rows.append(("Command", command().strip(), 1))
+            rows += [("Port", str(port.get_value_as_int()), 2), ("Address", f"http://localhost:{port.get_value_as_int()}", None),
+                     ("Script", file, None)]
+            for row, (name, value, step) in enumerate(rows):
+                name = label(name, "subtle")
+                name.set_valign(Gtk.Align.START)
+                grid.attach(name, 0, row, 1, 1)
+                value = note(value, "")
+                value.set_hexpand(True)
+                value.set_width_chars(40)
+                value.set_max_width_chars(48)
+                grid.attach(value, 1, row, 1, 1)
+                if step is not None and (not row or rows[row - 1][2] != step):
+                    change = button("Change", lambda s=step: show(s), "small")
+                    change.set_valign(Gtk.Align.START)
+                    change.update_property([Gtk.AccessibleProperty.LABEL], [f"Change: {titles[step]}"])
+                    grid.attach(change, 2, row, 1, 1)
+            text.get_buffer().set_text(script().rstrip())
+            warn_last()
+            later.set_text(f"Once it runs, connect your favorite harness, such as OpenCode, to http://localhost:{port.get_value_as_int()}/v1 and ask the model "
+                           f"to edit {file}. Then restart the engine with Tokenburner for the changes to take effect.")
+            agreed[:] = self.running
+            outcome.set_text((f"This stops first:\n{self.stopping_text(self.running)}\n\n" if self.running else "")
+                             + "The app saves the script, adds it to your list and starts it in a terminal window. Loading a large model can take some minutes.\n"
+                             "Once it runs, you can raise the context length with the pencil on its card.")
+        agreed = []  # what the last page said is stopped
+
+        def port_problem():
+            """Why the port cannot be used, or "". One of an engine that stops for the new one is fine."""
+            number = port.get_value_as_int()
+            if any(item.port == number for item in self.running.values()):
+                return ""
+            user = engine_process.port_user(number)
+            if not user:
+                return ""
+            other = free_port(number + 1 if number < 65000 else 8080)
+            remedy.set_label(f"Use port {other}")
+            remedy.set_visible(True)
+            return f"Port {number} is in use by {user}."
+
+        def other_port():
+            port.set_value(int(remedy.get_label().split()[-1]))
+            show(now[0])
+
+        def proceed():
+            """Check this step and go on. Returns the next step."""
+            port.update()
+            slots.update()
+            if now[0] == 1:
+                if not known[0].kind and (why := engine_launch.command_problem(command())):
+                    raise ValueError(why)
+                if known[0].kind and not context_length(length.get_text()):
+                    raise ValueError("Write the context length, such as 32768 or 32k.")
+                most = engine_launch.needs(models[0])[0] if known[0].kind else 0
+                if 0 < most < context_length(length.get_text()):
+                    raise ValueError(f"This model can do at most {most:,} tokens.")
+            elif now[0] == 2 and (why := port_problem()):
+                raise ValueError(why)
+            return now[0] + 1
 
         def ask():
-            chosen, (name, port) = model(), helpers[0]
+            if not (found := helper()):
+                unsure.set_text("No model is running any more.")
+                return
+            name, address = found
             write.set_sensitive(False)
-            origin.set_text(f"{name} is reading the engine's guide…")
-            chats.append(chat := engine_review.Chat(port))
+            unsure.set_text(f"{name} is reading the engine's guide…")
+            chats.append(chat := engine_review.Chat(address))
 
             def run():
                 try:
-                    programs = sorted({str(p) for key in keys for p in built_programs(key, MODELS) if os.path.isfile(p)}
-                                      | {str(p) for p in engine_update.programs(folders[0]) if ".so" not in p.name})[:20]
-                    options = sorted({flag for key in keys for flag in engine_review.flags(key)})[:120]
-                    answer = chat.ask([engine_launch.for_model(page, folders[0], programs, options, chosen, known[1], cards, limit)
-                                       for limit in engine_review.LIMITS], lambda _: None)
-                    notes, text = engine_launch.answered(answer, page, chosen)
+                    answer = chat.ask([engine_launch.for_model(page, folder, programs, models[0], cards, limit) for limit in engine_review.LIMITS],
+                                      lambda _: None)
+                    notes, found = engine_launch.answered(answer)
                 except Exception as exc:  # whatever an engine answers, the window goes on
-                    notes, text = str(exc), ""
-                GLib.idle_add(done, chat, name, notes, text)
+                    notes, found = str(exc), ""
+                GLib.idle_add(done, chat, name, notes, found)
             threading.Thread(target=run, daemon=True).start()
 
-        def done(chat, name, notes, text):
+        def done(chat, name, notes, found):
             if not closed:
                 write.set_sensitive(True)
                 if not chat.cancelled:
-                    if text:
-                        show_text(text)
-                        origin.add_css_class("accent")
-                    origin.set_text((f"Suggested by your local model, {name}. It can be wrong, so read it and compare it with the engine's guide."
-                                     if text else f"{name} could not write a script.") + (f"\n{notes[:500]}" if notes else ""))
+                    if found:
+                        editor.get_buffer().set_text(found)
+                    unsure.set_text((f"Suggested by your local model, {name}. It can be wrong, so read it and compare it with the engine's guide."
+                                     if found else f"{name} could not write a command.") + (f"\n{notes[:500]}" if notes else ""))
+                    fit()
             return False
-
-        def ready(key, port):
-            helpers.append((profile(key)[0], port))
-            write.set_label(f"Let {helpers[0][0]} write it")
-            write.set_visible(bool(model()))
 
         def look():
             try:
                 found = engine_launch.server(folders, (page, repo))
-                port = free_port(8000 if found.kind == "vllm" else 8080)
-                here = [item for item in engine_launch.find_models(model_places()) if item.kind == ("folder" if found.kind == "vllm" else "gguf")
-                        or not found.kind]
+                first = free_port({"vllm": 8000, "pyroclast": 7878}.get(found.kind, 8080))
+                built = [] if found.kind else sorted(str(p) for place in folders for p in engine_update.programs(place) if ".so" not in p.name)[:20]
             except Exception as exc:  # shown in the window
-                GLib.idle_add(lambda: closed or error.set_text(str(exc)))
+                GLib.idle_add(lambda: bool(closed or error.set_text(str(exc))) and False)
                 return
-            GLib.idle_add(looked, found, port, here)
+            GLib.idle_add(looked, found, first, built)
 
-        def looked(found, port, here):
+        def looked(found, first, built):
             if not closed:
-                known[:] = found, port
-                models.extend(here)
-                other.set_sensitive(True)
-                if found.kind == "vllm":
-                    other.set_label("Choose a folder…")
-                if not found.kind and folders:
-                    aid.append(self.helper("write this launcher", ready)[0])
-                if repo and not found.kind:
-                    link = button(repo, lambda: self.open_page(repo), "quiet")
-                    link.set_halign(Gtk.Align.START)
-                    aid.prepend(link)
-                fitting = [item for item in models if item.size < .85 * sum(cards)]  # the rest is for the chats
-                best = max(fitting or models, key=lambda item: item.size if fitting else -item.size, default=None)
-                show_models(models.index(best) if best else 0)
+                known[0] = found
+                programs.extend(built)
+                port.set_value(first)
+                where.set_text(f"Chat programs reach the model at this port on this computer. {first} is free; keep it if you have no reason for another one.")
+                values.set_visible(bool(found.kind))
+                own.set_visible(not found.kind)
+                several.set_visible(found.kind == "vllm" and len(counts) > 1)
+                if not found.kind:
+                    command = engine_launch.guess(page, folder, programs)
+                    editor.get_buffer().set_text(command)
+                    unsure.set_text(f"The app does not know {page}, so this command is a guess. Compare it with the engine's guide." if command else
+                                    f"The app does not know {page}. Write the command that starts it; the engine's guide tells how.")
+                    if folders and (able := helper()):
+                        write.set_label(f"Let {able[0]} write it")
+                        write.set_visible(True)
+                    if repo:
+                        aid.append(button("Open the engine's page", lambda: self.open_page(repo), "quiet"))
+                changed()
             return False
-        picker.connect("notify::selected", changed)
 
         def response(_, result):
-            if result not in (Gtk.ResponseType.OK, Gtk.ResponseType.APPLY):
+            if result == Gtk.ResponseType.REJECT:
+                show(now[0] - 1)
+                return
+            if result != Gtk.ResponseType.OK:
                 dialog.destroy()
                 return
-            text = editor.get_buffer().props.text
-            if why := engine_launch.problem(text):
-                error.set_text(why)
-                return
+            remedy.set_visible(False)
             try:
-                path = engine_launch.save(new_launcher_place(), page, model(), text)
+                if now[0] < len(titles) - 1:
+                    show(proceed())
+                    return
+                if self.tuning or self.pending[0]:
+                    raise ValueError(BUSY_TUNING if self.tuning else "Another engine is starting. Wait until it runs, then try again.")
+                if why := port_problem() or engine_launch.problem(script()):
+                    raise ValueError(why)
+                path = engine_launch.save(new_launcher_place(), page, models[0], script())
+            except ValueError as exc:
+                error.set_text(str(exc))
+                fit()
+                return
             except OSError as exc:
                 error.set_text(f"Could not save the launcher: {exc}")
+                fit()
                 return
             dialog.destroy()
-            self.add_launcher(path, page)
+            self.add_launcher(path, page, guide=False)
             if path in IMPORTS:
-                self.status.set_text(f"Created {path.replace(str(Path.home()), '~')}")
-                if result == Gtk.ResponseType.APPLY:
-                    self.change(path)
+                self.change(path, agreed=agreed)
 
         def gone(_):
             closed.append(True)
@@ -2736,10 +3403,68 @@ class EngineApp(Gtk.Application):
                 chat.cancel()
         dialog.connect("destroy", gone)
         dialog.connect("response", response)
+        show(0)
+        changed()
         dialog.present()
         threading.Thread(target=look, daemon=True).start()
 
-    def add_launcher(self, path, engine):
+    def first_launcher(self, engine):
+        """The guide to an engine's first launcher: what one is, and two ways to get it."""
+        if engine not in CATEGORIES or any(family(key) == engine for key in IMPORTS):
+            return
+        self.guided = engine
+        dialog, content, _ = self.form(f"Set up {engine}", "")
+        dialog.get_widget_for_response(Gtk.ResponseType.OK).set_visible(False)
+        dialog.get_widget_for_response(Gtk.ResponseType.CANCEL).set_label("Later")
+        dialog.set_default_size(560, -1)
+        about = label(f"{engine} is in your list. Next it needs a launcher: a small Bash script that starts it with one model. "
+                      "Afterwards you start the model here with one click.", "subtle")
+        about.set_wrap(True)
+        about.set_max_width_chars(64)
+        content.append(about)
+
+        def choice(icon, title, text, action):
+            line = box(gap=14)
+            sign = Gtk.Image.new_from_icon_name(icon)
+            sign.set_pixel_size(28)
+            line.append(sign)
+            words = box(True, 3)
+            words.append(label(title, "strong"))
+            note = label(text, "subtle")
+            note.set_wrap(True)
+            note.set_max_width_chars(54)
+            words.append(note)
+            line.append(words)
+            item = Gtk.Button(child=line)
+            item.add_css_class("choice")
+            item.update_property([Gtk.AccessibleProperty.LABEL], [title])
+
+            def clicked(_):
+                dialog.destroy()
+                action(engine)
+            item.connect("clicked", clicked)
+            content.append(item)
+        choice("document-new-symbolic", "Create a launcher", "Choose your model, its settings and a port. The app writes the script and starts it.",
+               self.create_launcher)
+        choice("document-open-symbolic", "Import a launcher", "Use a .sh script that you have. It stays where it is and is not changed.", self.import_launcher)
+        dialog.connect("response", lambda *_: dialog.destroy())
+        dialog.present()
+
+    guided = ""  # the engine whose first launcher the guide is about
+
+    def launcher_ready(self, key):
+        """The end of the guide: start the first launcher, or look at it first."""
+        port = engine_process.launcher_port(key, MODELS)
+        length = self.lengths.get(key) or next(iter(context_setting(key)[1]), 0)
+        name, details = profile(key)
+        facts = [f"Model: {name}" + (f"  ·  {details}" if details else ""), f"Script: {key.replace(str(Path.home()), '~')}", f"Port: {port or 'known once it runs'}"]
+        if length:
+            facts.append(f"Context: {length:,} tokens")
+        self.ask(f"{family(key)} is ready", "\n".join(facts) + "\n\nIt starts in a terminal window, where you see what the engine says. Loading a large model can take "
+                 "some minutes.\nThe pencil on its card changes the name and the context length, the gauge finds its fastest settings.",
+                 "Start now", lambda: self.change(key))
+
+    def add_launcher(self, path, engine, guide=True):
         try:
             save_imports(load_imports() | {path})
             edit_categories(lambda _, assigned: assigned.update({path: engine}))
@@ -2750,6 +3475,9 @@ class EngineApp(Gtk.Application):
         self.selected = engine
         self.refresh(force=True)
         self.status.set_text(f"Imported into {engine}: {Path(path).name}")
+        guided, self.guided = self.guided, ""
+        if guided == engine and guide:
+            self.launcher_ready(path)
 
     def setup_detected(self):
         """Offer to turn a discovered local engine into the first managed engine."""
@@ -2872,32 +3600,70 @@ class EngineApp(Gtk.Application):
             content.append(item)
         choice("folder-symbolic", "On this computer", "Choose the folder of an engine you already have.", self.edit_engine)
         choice("folder-download-symbolic", "From GitHub",
-               "Paste its address. The app looks at what you need, then downloads and builds it where you want.", self.get_engine)
+               "Paste its address. Your running model helps to check how it is built, and the app builds it where you want." if CATEGORIES else
+               "New to this? Start here. Tokenburner downloads an engine and builds it for you.", self.get_engine)
         dialog.connect("response", lambda *_: dialog.destroy())
         dialog.present()
 
     def get_engine(self, address=""):
-        """Ask for the address of a repository and look at it."""
-        dialog, content, error = self.form("Get an engine from GitHub", "Next")
-        content.append(label("GitHub address", "subtle"))
+        """Ask for the address of a repository and look at it.
+
+        The first engine needs no model: the app builds it by its own rules. Later ones need a running model that helps.
+        """
+        first = not CATEGORIES
+        dialog, content, error = self.form("Set up your first engine" if first else "Get an engine from GitHub", "Continue")
+        go = dialog.get_widget_for_response(Gtk.ResponseType.OK)
+
+        def words(text):
+            item = label(text, "subtle")
+            item.set_wrap(True)
+            item.set_max_width_chars(56)
+            return item
         entry = Gtk.Entry(text=address, placeholder_text="https://github.com/ggml-org/llama.cpp", activates_default=True)
         entry.update_property([Gtk.AccessibleProperty.LABEL], ["GitHub address"])
-        content.append(entry)
-        note = label("Next reads how the engine is built and checks your computer for the tools. Nothing is built or installed yet.", "subtle")
-        note.set_wrap(True)
-        note.set_max_width_chars(56)
-        content.append(note)
-        content.append(self.helper("read the engine's guide and check the build command")[0])
+        usual = None
+        if first:
+            go.add_css_class("go")
+            own = address not in ("", engine_build.FIRST)
+            content.append(words("An engine is the program that runs AI models on your computer. Tokenburner downloads one and builds it for you."))
+            usual = Gtk.CheckButton(label="llama.cpp, recommended for your first engine", active=not own)
+            other = Gtk.CheckButton(label="Another engine from GitHub", group=usual, active=own)
+            about = words("Works with most computers and with the many models in the GGUF format.")
+            about.set_margin_start(28)
+            entry.set_margin_start(28)
+            entry.set_visible(own)
+            entry.set_placeholder_text("https://github.com/…")
+
+            def picked(_):
+                entry.set_visible(other.get_active())
+                error.set_text("")
+                if other.get_active():
+                    entry.grab_focus()
+            other.connect("toggled", picked)
+            for item in usual, about, other, entry:
+                content.append(item)
+            content.append(words("When you continue, the app checks what your computer has for this. Nothing is downloaded or installed yet."))
+        else:
+            content.append(label("GitHub address", "subtle"))
+            content.append(entry)
+            content.append(words("When you continue, the app reads how the engine is built and checks your computer for the tools. Nothing is built or installed yet."))
+            go.set_sensitive(False)
+            content.append(self.helper("read the engine's guide and check the build command", lambda *_: go.set_sensitive(True), required=True)[0])
         content.append(error)
         closed = []
 
         def shown(plan, problem):
             if not closed:
                 dialog.set_sensitive(True)
+                if plan and first and (why := engine_build.obstacle(plan, gpu_makers(), str(Path.home()))):
+                    usual.set_active(True)
+                    problem = (f"{why} Start with llama.cpp, which is chosen now."
+                               + ("" if engine_build.command(plan) else f" Once it runs a model, that model can help you add {plan.name}."))
+                    plan = None
                 error.set_text(problem)
                 if plan:
                     dialog.destroy()
-                    self.build_engine(plan)
+                    self.build_engine(plan, first)
             return False
 
         def look(text):
@@ -2912,18 +3678,22 @@ class EngineApp(Gtk.Application):
                 return
             error.set_text("Looking at the repository…")
             dialog.set_sensitive(False)
-            threading.Thread(target=look, args=(entry.get_text(),), daemon=True).start()
+            threading.Thread(target=look, args=(engine_build.FIRST if first and usual.get_active() else entry.get_text(),), daemon=True).start()
         dialog.connect("destroy", closed.append)
         dialog.connect("response", response)
         dialog.present()
 
-    def build_engine(self, plan):
-        """What a repository needs, where to put it and how it is built. The user decides."""
+    def build_engine(self, plan, first=False, failed=None):
+        """What a repository needs, where to put it and how it is built. The user decides.
+
+        first: for somebody's first engine; the app decides, and the choices are under Details.
+        failed: the job of an earlier try, whose download is used again.
+        """
         dialog, content, error = self.form(f"Build {plan.name}", "Download and build")
         dialog.set_default_size(640, -1)
         area = dialog.get_content_area()
         area.remove(content)
-        page = Gtk.ScrolledWindow(propagate_natural_height=True, max_content_height=500)  # fits a small screen, whatever the model writes
+        page = Gtk.ScrolledWindow(propagate_natural_height=True, max_content_height=600 if first else 500)  # fits a small screen, whatever the model writes
         page.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         page.set_child(content)
         area.append(page)
@@ -2932,9 +3702,21 @@ class EngineApp(Gtk.Application):
         area.append(foot)
         go = dialog.get_widget_for_response(Gtk.ResponseType.OK)
         address = plan.url + (f"/tree/{plan.branch}" if plan.branch else "")
+        proposal = failed["folder"] if failed else str(new_engine_place() / plan.name)
+        tried = failed["tried"] if failed else []
+        whole, summary = content, label("", "subtle")
+        if first:
+            if not failed:
+                proposal = str(engine_build.free_folder(Path(proposal)))
+            summary.set_wrap(True)
+            summary.set_wrap_mode(2)
+            summary.set_max_width_chars(74)
+            whole.append(summary)
+            content = box(True, 10)  # the choices, for Details
+            content.set_margin_top(8)
         content.append(label(address, "subtle"))
         place = box(gap=8)
-        folder = Gtk.Entry(text=str(new_engine_place() / plan.name), hexpand=True)
+        folder = Gtk.Entry(text=proposal, hexpand=True)
         folder.update_property([Gtk.AccessibleProperty.LABEL], ["Folder for the engine"])
 
         def choose_folder():
@@ -2961,18 +3743,20 @@ class EngineApp(Gtk.Application):
             content.append(label("Build it for", "subtle"))
             picker = Gtk.DropDown.new_from_strings([engine_build.BACKENDS[key] for key in plan.backends])
             picker.update_property([Gtk.AccessibleProperty.LABEL], ["Build it for"])
-            picker.set_selected(plan.backends.index(engine_build.best_backend(plan, gpu_makers())))
+            picker.set_selected(plan.backends.index(engine_build.simple_backend(plan, gpu_makers(), proposal, failed["avoid"] if failed else ()) if first else
+                                                    engine_build.best_backend(plan, gpu_makers()) or plan.backends[0]))
             content.append(picker)
-        content.append(label("What it needs", "subtle"))
+        whole.append(label("What it needs", "subtle"))
         needs = box(True, 4)
-        content.append(needs)
+        whole.append(needs)
         content.append(label("Build command, run in the engine's folder", "subtle"))
         command = Gtk.Entry(placeholder_text="Leave it empty to download only")
         command.update_property([Gtk.AccessibleProperty.LABEL], ["Build command"])
         content.append(command)
         server, chats, finders, closed, turn = [], [], [], [], [0]
-        help_area, who = self.helper("check this command against the engine's guide", lambda *found: (server.append(found), check(), ask()))
-        content.append(help_area)
+        if not first:
+            help_area, who = self.helper("check this command against the engine's guide", lambda *found: (server.append(found), check(), ask()))
+            content.append(help_area)
         advice = label("")
         advice.set_wrap(True)
         advice.set_wrap_mode(2)
@@ -3035,7 +3819,7 @@ class EngineApp(Gtk.Application):
             notes.append(f"It also has {' and '.join(n for n in plan.setup if n.endswith('.sh'))}. Its guide on GitHub may ask for that instead.")
         elif not plan.backends and plan.kind == "cmake":
             notes.append("Its guide on GitHub may name options for your graphics card. Add them to the command.")
-        for text in notes:
+        for text in notes if not first else ():
             note = label(text, "subtle")
             note.set_wrap(True)
             note.set_max_width_chars(74)
@@ -3044,10 +3828,28 @@ class EngineApp(Gtk.Application):
         site.set_halign(Gtk.Align.START)
         content.append(site)
         show = Gtk.CheckButton(label="Open the engine's folder when it is done")
-        foot.append(show)
+        if first:
+            content.append(show)
+            more = Gtk.Expander(label="Details", child=content, expanded=True)
+            more.connect("notify::expanded", lambda *_: fit())
+            whole.append(more)
+            go.add_css_class("go")
+            whole.append(label("A terminal opens and shows the progress. Building can take a while; you can leave it alone.", "subtle"))
+        else:
+            foot.append(show)
         foot.append(label("Building runs code from this repository with your user's rights. Go on only if you trust it.", "subtle"))
         foot.append(error)
         proposed = [""]
+
+        def fit():
+            """Make a beginner's window as high as what it shows now."""
+            def resize():
+                if not closed:
+                    dialog.set_default_size(640, dialog.measure(Gtk.Orientation.VERTICAL, 640)[1])
+                return False
+            if first:
+                GLib.idle_add(resize)
+                GLib.timeout_add(80, resize)  # new text has its final size only after it was drawn
 
         def backend():
             return plan.backends[picker.get_selected()] if picker else ""
@@ -3119,6 +3921,9 @@ class EngineApp(Gtk.Application):
         def check(*_):
             """Look for the tools again."""
             clear(needs)
+            kit = KITS.get(backend())
+            summary.set_text(("The code is already downloaded. " if failed else "") + f"{plan.name} goes in {folder.get_text().replace(str(Path.home()), '~')}"
+                             + (f" and will use {kit}." if kit else "."))
             found = engine_build.tools(plan, backend(), folder.get_text().strip() or "/")
             missing = [tool for tool in found if not tool.found]
             fresh = [tool for tool in found if tool.found and tool.package in fetched]
@@ -3154,6 +3959,16 @@ class EngineApp(Gtk.Application):
             if suggested[0] and hard:
                 offers.append((suggested[0], {tool.package for tool in hard}, f"Suggested by {profile(server[0][0])[0]}. Check it first; it can be wrong."))
             for text, kits, about in offers:
+                if first:
+                    item = button("Install what is missing", lambda text=text, kits=kits: fetch(text, kits), "go")
+                    item.set_halign(Gtk.Align.START)
+                    needs.append(item)
+                    shown = label(f"This opens a terminal, which asks for your password and runs:\n{text}", "subtle")
+                    shown.set_wrap(True)
+                    shown.set_max_width_chars(70)
+                    shown.set_selectable(True)
+                    needs.append(shown)
+                    continue
                 if about:
                     needs.append(label(about, "subtle"))
                 line = box(gap=8)
@@ -3176,18 +3991,25 @@ class EngineApp(Gtk.Application):
                 item.set_tooltip_text("The running model looks for the right packages. You see them before anything is installed.")
                 item.set_halign(Gtk.Align.START)
                 needs.append(item)
+            if first and not known and any(tool.package for tool in missing) and not pages:
+                needs.append(label("Install these with your system's software manager, then choose Check again.", "subtle"))
             if missing:
                 again = button("Check again", check, "quiet")
                 again.set_halign(Gtk.Align.START)
                 needs.append(again)
             ready[0] = not missing
+            lacking[0] = any(tool.package for tool in missing)
             show_action()
 
         def show_action(*_):
             building = command.get_text().strip()
             go.set_label("Download only" if not building else "Download and build" if ready[0] else "Build anyway")
-            go.set_sensitive(not (building and install["kits"]))  # not with half of its tools
-        ready = [True]
+            # Not with half of its tools; and a beginner's build without them would only fail.
+            go.set_sensitive(not (building and (install["kits"] or first and lacking[0] and building == proposed[0])))
+            if first and building and (ready[0] or not go.get_sensitive()):
+                go.set_label("Build" if failed else "Download and build")
+            fit()
+        ready, lacking = [True], [False]
 
         def propose(*_):
             """The command for the chosen graphics card, unless the user wrote one."""
@@ -3208,12 +4030,15 @@ class EngineApp(Gtk.Application):
                 return
             build = command.get_text().strip()
             try:
-                path = engine_build.check_folder(folder.get_text())
+                again = bool(failed) and folder.get_text().strip() == failed["folder"]
+                path = Path(failed["folder"]) if again else engine_build.check_folder(folder.get_text())
                 if any(item["folder"] == str(path) for item in self.builds.values()):
                     raise ValueError("An engine is being built there already.")
                 taken = {name.lower() for name in (*engine_names(), OTHER, *(item["name"] for item in self.builds.values()))}
                 name = next(name for name in (plan.name, *(f"{plan.name} {n}" for n in range(2, 99))) if name.lower() not in taken)
-                job, script = engine_build.begin(name, address, plan.branch, path, build, build != proposed[0], show.get_active())
+                job, script = engine_build.begin(name, address, plan.branch, path, build, build != proposed[0], show.get_active(),
+                                                 [*tried, backend()] if first else None,
+                                                 "" if not again else "same" if tried and tried[-1] == backend() else "new")
                 try:
                     subprocess.Popen(engine_process.in_terminal(shutil.which, f"Build {name}", Path.home(), script), start_new_session=True)
                 except OSError:
@@ -3224,8 +4049,8 @@ class EngineApp(Gtk.Application):
                 return
             dialog.destroy()
             self.watch_builds()
-            self.status.set_text(f"{name} is being {'built' if build else 'downloaded'} in the terminal. "
-                                 "The app adds it to the list when it is done. You can keep using your models.")
+            self.status.set_text(f"{name} is being {'built' if build else 'downloaded'} in the terminal. " + ("When it is done, the app helps you choose a model." if first else
+                                    "The app adds it to the list when it is done. You can keep using your models."))
         dialog.connect("response", response)
         dialog.present()
 
@@ -3244,15 +4069,15 @@ class EngineApp(Gtk.Application):
             if item["state"] in ("wait", "start", "build"):
                 continue
             del self.builds[job]
-            job.unlink(missing_ok=True)
-            self.end_build(item)
+            self.end_build(item, engine_build.forget(job))
             break  # one window at a time
         else:
             if changed:
                 self.render()
 
-    def end_build(self, item):
+    def end_build(self, item, output=""):
         name, folder, state = item["name"], item["folder"], item["state"]
+        first = item.get("first", False)
 
         def add():
             try:
@@ -3268,13 +4093,22 @@ class EngineApp(Gtk.Application):
             self.refresh(force=True)
             if item["show"]:
                 self.open_folder(folder)
+            if first and item["build"]:
+                self.guided = saved
+                self.create_launcher(saved, f"{saved} is built and ready. Now it needs a model. The app writes a launcher for it: "
+                                     "a small script that starts the engine with this model, with one click.")
+            else:
+                self.first_launcher(saved)
             GLib.timeout_add(200, lambda: self.chosen and self.chosen.grab_focus() and False)  # scrolls the list to it
             self.status.set_text(f"{saved} is {'built' if item['build'] else 'downloaded'} and in the list. It is in {folder}.\n"
-                                 + ("Its icon comes from the repository; Edit engine… changes it. " if icon else "") + "Next, import a launcher: a Bash script that starts it with a model.")
+                                 + ("Its icon comes from the repository; Edit engine… changes it. " if icon else "") + ("Next, choose a model for it." if first else "Next, import a launcher: a Bash script that starts it with a model."))
         if state == "done":
             add()
             return
         self.render()
+        if first:
+            self.first_failed(item, *(engine_build.cause(output) if state != "stopped" else ("stopped", "Its terminal was closed before it was done.")))
+            return
         if state == "download-failed" or not Path(folder, ".git").exists():
             self.status.set_text(f"{name} was not downloaded" + (". The terminal says why." if state != "stopped" else ": its terminal was closed."))
             return
@@ -3283,6 +4117,32 @@ class EngineApp(Gtk.Application):
                   "The terminal was closed before the build was done.")
                  + f"\n\nThe code is in {folder}. You can add the engine to the list anyway: then Edit engine… and the notices about "
                  "new commits work, and you can build it there by hand. Nothing is deleted either way.", "Add anyway", add)
+
+    def first_failed(self, item, kind, why):
+        """Say in plain words why somebody's first engine was not built, and offer another try."""
+        name, folder = item["name"], Path(item["folder"])
+        plan = None
+        if item["state"] != "download-failed" and (folder / ".git").exists():
+            url, branch = engine_update.github(item["repo"])
+            try:
+                plan = engine_build.plan_at(engine_update.Source("", folder, url), "HEAD", url, branch)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                pass  # the download was not complete
+        tried = item["tried"]
+        if plan and plan.backends and kind in ("", "tool"):
+            other = engine_build.simple_backend(plan, gpu_makers(), folder, tried)
+            if other and other not in tried:
+                why += f"\n\nTry again builds it in another way, which may work: for {KITS[other]}."
+        elif plan:
+            tried = tried[:-1]  # the same way again; the cause was something else
+
+        def again():
+            if not plan:
+                self.get_engine(item["repo"])
+                return
+            self.build_engine(plan, True, {"folder": str(folder), "tried": item["tried"], "avoid": tried})
+        self.ask(f"{name} was not {'built' if plan else 'downloaded'}",
+                 why + (f"\n\nWhat was downloaded stays in {folder}, and is used again." if plan else ""), "Try again", again)
 
     def edit_engine(self, old=None, launcher=None):
         """Add an engine category, or edit one that was added before."""
@@ -3293,10 +4153,12 @@ class EngineApp(Gtk.Application):
         content.append(name)
         content.append(label("Engine folder", "subtle"))
         words = Gtk.Entry(text=", ".join(CATEGORIES[old]["match"]) if old else "",
-                          placeholder_text="Choose the folder the engine is in", activates_default=True, hexpand=True)
+                          placeholder_text="~/llama.cpp", activates_default=True, hexpand=True)
         words.update_property([Gtk.AccessibleProperty.LABEL], ["Engine folder"])
         words.set_tooltip_text("Launchers that start something in this folder are put under this engine.\n"
                                "Program names work too, separated by commas. Empty: the engine's name is looked for.")
+        proposed = [""]  # the name that came from the chosen folder
+        corrected = [""]  # the main folder, if the user chose one inside it
 
         def choose_folder():
             chooser = Gtk.FileDialog(title="Choose the engine's folder", accept_label="Select")
@@ -3313,13 +4175,16 @@ class EngineApp(Gtk.Application):
                 if not path or "," in path:
                     error.set_text("Choose a local folder without a comma in its path.")
                     return
+                picked, path = path, str(engine_launch.main_folder(path))
+                corrected[0] = path if path != picked else ""
                 # The new folder takes the place of the old one; program names stay.
                 rest = [w.strip() for w in words.get_text().split(",") if w.strip() and not w.strip().startswith(("/", "~"))]
                 words.set_text(", ".join([path, *rest]))
                 words.set_position(-1)
                 error.set_text("")
-                if not name.get_text().strip():
+                if name.get_text().strip() in ("", proposed[0]):
                     name.set_text(Path(path).name)
+                    proposed[0] = Path(path).name
                 if not repo.get_text().strip():
                     repo.set_text(engine_update.origin(path))
             chooser.select_folder(dialog, None, chosen)
@@ -3327,6 +4192,31 @@ class EngineApp(Gtk.Application):
         place.append(words)
         place.append(button("Choose folder…", choose_folder))
         content.append(place)
+        about = label("", "subtle")
+        about.set_wrap(True)
+        about.set_wrap_mode(2)
+        about.set_max_width_chars(56)
+        content.append(about)
+
+        def look(*_):
+            """Tell whether the app finds the engine's program in the folder."""
+            folders = [os.path.expanduser(w.strip()) for w in words.get_text().split(",") if w.strip().startswith(("/", "~"))]
+            there = [folder for folder in folders if os.path.isdir(folder)]
+            kind, _ = engine_launch.program(there, (name.get_text(), repo.get_text())) if there else ("", "")
+            for style_class in "good", "accent", "subtle":
+                about.remove_css_class(style_class)
+            about.add_css_class("good" if kind else "accent" if there else "subtle")
+            moved = "\nYou chose a folder inside the engine, so the app took its main folder." if corrected[0] and corrected[0] in there else ""
+            about.set_text(f"✓  Found the program of {({'llama': 'llama.cpp', 'pyroclast': 'Pyroclast', 'vllm': 'vLLM'})[kind]}.{moved}" if kind else
+                           "No program of llama.cpp, Pyroclast or vLLM was found here. Is this the engine's main folder, and is it built? "
+                           "If it is another engine, you can add it; you then enter its start command yourself." + moved if there else
+                           "Choose the engine's main folder, for example ~/llama.cpp. You need not look for a bin folder inside it.")
+            GLib.timeout_add(80, fit)  # new text has its final size only after it was drawn
+
+        def fit():
+            if dialog.get_visible():
+                dialog.set_default_size(480, dialog.measure(Gtk.Orientation.VERTICAL, 480)[1])
+            return False
         content.append(label("GitHub repository (optional)", "subtle"))
         repo = Gtk.Entry(text=CATEGORIES[old].get("repo", "") if old else "",
                          placeholder_text="https://github.com/owner/engine", activates_default=True)
@@ -3334,6 +4224,9 @@ class EngineApp(Gtk.Application):
         repo.set_tooltip_text("Where the engine came from. The app looks there for new commits once an hour.\n"
                               "Add /tree/ and a name for another branch. Empty: no update notices.")
         content.append(repo)
+        for field in words, name, repo:
+            field.connect("changed", look)
+        look()
         content.append(label("Monitor page (optional)", "subtle"))
         monitor = Gtk.Entry(text=CATEGORIES[old].get("monitor", "") if old else "",
                             placeholder_text="http://localhost:{port}/metrics", activates_default=True)
@@ -3426,6 +4319,8 @@ class EngineApp(Gtk.Application):
                 self.selected = saved
                 self.refresh(force=True)
                 self.status.set_text(f"Saved engine: {saved}")
+                if not old:
+                    self.first_launcher(saved)
                 return False
 
             def look():
@@ -3503,8 +4398,14 @@ class EngineApp(Gtk.Application):
                 GLib.idle_add(finish, result, None)
         threading.Thread(target=run, daemon=True).start()
 
-    def change(self, target, stopping=()):
-        """Stop the launchers in stopping, or for a target everything that runs, then start target."""
+    def change(self, target, stopping=(), agreed=()):
+        """Stop the launchers in stopping, or for a target everything that runs, then start target.
+
+        agreed: the launchers that the user has already agreed to stop.
+        """
+        if self.tuning:
+            self.status.set_text(BUSY_TUNING)
+            return
         stopping = stopping or tuple(self.running)
         if not stopping:
             self.launch(target)
@@ -3518,13 +4419,28 @@ class EngineApp(Gtk.Application):
                 if left := engine_process.stop(key):
                     raise RuntimeError(f"{profile(key)[0]} did not stop completely (PID {', '.join(map(str, left))}). Check its terminal.")
 
+        def go():
+            self.work("Stopping engine…", stop, lambda _: self.launch(target) if target else self.status.set_text("Engine stopped."))
+        if set(known) <= set(agreed):
+            go()
+            return
         what = self.stopping_text(known)
         self.ask(f"Switch to {describe(target)}?" if target else "Stop engine?",
-                 f"This stops:\n{what}\n\nRequests it is answering now are interrupted.", "Switch" if target else "Stop",
-                 lambda: self.work("Stopping engine…", stop,
-                                   lambda _: self.launch(target) if target else self.status.set_text("Engine stopped.")))
+                 f"This stops:\n{what}\n\nRequests it is answering now are interrupted.", "Switch" if target else "Stop", go)
+
+    def environment(self, key, tuned=True):
+        """What the app hands to a launcher: slots and context length as chosen, and what tuning found while it still holds."""
+        env = {name: str(self.slots[key]) for name in SLOT_SETTINGS} if key in self.slots and takes_slots(key) else {}
+        if key in self.lengths and (name := context_setting(key)[0]):
+            env[name] = str(self.lengths[key])
+        if tuned and key in self.tuned and self.tuned[key].get("fingerprint") == fingerprint(key):
+            env.update(engine_tune.environment(self.tuned[key]["settings"]))
+        return env
 
     def launch(self, key):
+        if self.tuning:
+            self.status.set_text(BUSY_TUNING)
+            return
         if self.pending[0] or not available(key):
             self.status.set_text("Cannot start: the launcher is missing or another one is starting.")
             return
@@ -3532,13 +4448,10 @@ class EngineApp(Gtk.Application):
         if port and (user := engine_process.port_user(port)):
             self.status.set_text(f"Cannot start: port {port} is in use by {user}.")
             return
-        slots = [f"{name}={self.slots[key]}" for name in SLOT_SETTINGS] if key in self.slots and takes_slots(key) else []
         try:
             subprocess.Popen(engine_process.in_terminal(
-                shutil.which, describe(key), Path(key).parent,
-                ["env", *slots, sys.executable, str(APP_DIR / "engine_launch.py"), "run", key, engine_process.MARK]
-                if engine_launch.MARKER in script_text(key) else  # written by the app, so it explains errors to a beginner
-                ["env", f"{engine_process.MARK}={key}", *slots, "bash", key]), cwd=Path(key).parent, start_new_session=True)
+                shutil.which, describe(key), Path(key).parent, engine_launch.command(key, engine_process.MARK, self.environment(key))),
+                cwd=Path(key).parent, start_new_session=True)
         except OSError as exc:
             self.status.set_text(str(exc))
             return

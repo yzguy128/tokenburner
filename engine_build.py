@@ -20,6 +20,7 @@ from engine_update import Source, git
 
 JOBS = engine_update.TRACKERS.with_name("builds")  # one file for each build that the app has not dealt with yet
 LIST = 12000  # characters of package names to send
+FIRST = "https://github.com/ggml-org/llama.cpp"  # recommended to somebody who has no engine yet
 ROOM = 10  # GB of free disk space below which a build is likely to fail
 BACKENDS = {"hip": "ROCm (AMD)", "cuda": "CUDA (NVIDIA)", "vulkan": "Vulkan (AMD and NVIDIA)", "cpu": "No graphics card, processor only"}
 
@@ -56,6 +57,7 @@ class Plan:
     modules: bool     # it has git submodules
     setup: tuple      # its own setup files, for a kind the app does not know
     guide: str = ""   # what its own guides say about building, for the model that helps
+    switch: tuple = ()  # its CMake option that chooses the backend, like ("FAST_BACKEND", {"hip": "HIP", "cuda": "CUDA"})
 
 
 @dataclass(frozen=True)
@@ -136,7 +138,7 @@ def suggest(source, commit, makers, programs, ask):
 def plan(url, branch, names, read):
     """names: files and folders at the top. read(path): the text of a file, or ""."""
     kind = "cmake" if "CMakeLists.txt" in names else "cargo" if "Cargo.toml" in names else ""
-    backends, version, glslc = (), (), False
+    backends, version, glslc, switch = (), (), False, ()
     if kind == "cmake":
         top, ggml = read("CMakeLists.txt"), read("ggml/CMakeLists.txt")
         both = top + ggml
@@ -146,11 +148,38 @@ def plan(url, branch, names, read):
         backends += ("cpu",) if backends else ()
         asked = re.search(r"^\s*cmake_minimum_required\s*\(\s*VERSION\s+(\d+)\.(\d+)", top, re.M | re.I)
         version = (int(asked[1]), int(asked[2])) if asked else ()
+        if not backends:
+            switch = backend_switch(top)
+            backends = tuple(key for key in BACKENDS if key in switch[1]) if switch else ()
+        if not backends and re.search(r"^[^#\n]*(project|enable_language)\s*\([^)]*\bCUDA\b", top, re.M) and not re.search(r"\b(hip|rocm|vulkan|sycl)\b", top, re.I):
+            backends = ("cuda",)  # it works with nothing else
         glslc = "vulkan" in backends and "glslc" in read("ggml/src/ggml-vulkan/CMakeLists.txt")
     if kind == "cmake" and not backends and {"setup.py", "pyproject.toml"} <= names:
         kind = ""  # a Python package; pip runs CMake for its parts
     setup = tuple(sorted(name for name in names if name in ("setup.sh", "install.sh", "build.sh", "Makefile", "pyproject.toml", "setup.py")))
-    return Plan(url, branch, url.rsplit("/", 1)[1], kind, backends, version, glslc, ".gitmodules" in names, setup, guide(names, read))
+    return Plan(url, branch, url.rsplit("/", 1)[1], kind, backends, version, glslc, ".gitmodules" in names, setup, guide(names, read), switch)
+
+
+def backend_switch(text):
+    """The CMake option that chooses between makers' kits, with its word for each backend, or ()."""
+    words = {"HIP": "hip", "ROCM": "hip", "CUDA": "cuda", "VULKAN": "vulkan", "CPU": "cpu"}
+    for name in re.findall(r"^\s*set\s*\(\s*(\w*BACKEND\w*)\s+\S+\s+CACHE\s+STRING\b", text, re.M):
+        listed = re.search(rf"set_property\s*\(\s*CACHE\s+{name}\s+PROPERTY\s+STRINGS\s+([^)]*)\)", text)
+        found = {words[word.upper()]: word for word in re.findall(r"\w+", listed[1]) if word.upper() in words} if listed else {}
+        if {"hip", "cuda"} & set(found):
+            return name, found
+    return ()
+
+
+def documented(plan, backend):
+    """{CMake option: value} that the engine's own guide gives for this backend, without the switch itself."""
+    name, words = plan.switch
+    for line in re.sub(r"\\\n", " ", plan.guide).splitlines():
+        if re.match(r"\s*(\$ )?cmake\s+(?!--build)", line):
+            options = {key: value.strip("\"'") for key, value in re.findall(r"""(?<!\S)-D(\w+)(?::\w+)?=("[\w.;+-]*"|'[\w.;+-]*'|[\w.+-]+)(?=\s|$)""", line)}
+            if options.pop(name, "").upper() == words[backend].upper():
+                return options
+    return {}
 
 
 def guide(names, read):
@@ -206,18 +235,29 @@ def command(plan, backend=""):
     if plan.kind != "cmake":
         return ""
     before, options = "", "-DCMAKE_BUILD_TYPE=Release"
+    ours = "cpu" in plan.backends and not plan.switch  # it has the options of ggml
+    if plan.switch and backend:
+        own = documented(plan, backend)
+        own.pop("CMAKE_BUILD_TYPE", None)
+        if backend == "hip":
+            lists = [key for key in own if re.search(r"ARCH|TARGETS", key)] or ["CMAKE_HIP_ARCHITECTURES"]
+            if targets := amd_targets():
+                own.update({key: ";".join(targets) for key in lists})  # only for the cards that are here
+            own.setdefault("CMAKE_PREFIX_PATH", str(rocm() or "/opt/rocm"))
+        options += "".join(f" -D{key}={shlex.quote(value)}" for key, value in {plan.switch[0]: plan.switch[1][backend], **own}.items())
     if backend == "hip":
         folder = shlex.quote(str(rocm() or "/opt/rocm"))
         before = f'HIPCXX="$({folder}/bin/hipconfig -l)/clang" HIP_PATH="$({folder}/bin/hipconfig -R)" '
-        options += " -DGGML_HIP=ON"
-        if targets := amd_targets():
+        if ours:
+            options += " -DGGML_HIP=ON"
+        if ours and (targets := amd_targets()):
             options += " -DGPU_TARGETS=" + shlex.quote(";".join(targets))
     elif backend == "cuda":
-        options += " -DGGML_CUDA=ON"
+        options += " -DGGML_CUDA=ON" if ours else ""
         if not shutil.which("nvcc") and nvcc():
             options += f" -DCMAKE_CUDA_COMPILER={shlex.quote(nvcc())}"
     elif backend == "vulkan":
-        options += " -DGGML_VULKAN=ON"
+        options += " -DGGML_VULKAN=ON" if ours else ""
     return f"{modules}{before}cmake -S . -B build {options} && cmake --build build --config Release --parallel {engine_update.jobs()}"
 
 
@@ -267,6 +307,81 @@ def tools(plan, backend, folder):
     except (OSError, StopIteration):
         pass
     return found
+
+
+def simple_backend(plan, makers, folder, tried=()):
+    """Like best_backend, but never one that needs a maker's kit that is not complete, nor one that failed before if there is another."""
+    wishes = [key for key in dict.fromkeys((best_backend(plan, makers), "vulkan" if makers else "cpu", "cpu")) if key in plan.backends
+              and not any(tool.package in FAMILIES and not tool.found for tool in tools(plan, key, folder))]
+    return next((key for key in wishes if key not in tried), next(iter(wishes), ""))
+
+
+def obstacle(plan, makers, folder):
+    """Why the app cannot build this engine for this computer by itself, for somebody without a model that helps; "" if it can."""
+    if not command(plan):
+        return f"Tokenburner cannot build {plan.name} by itself."
+    if not plan.backends or simple_backend(plan, makers, folder):
+        return ""
+    if "hip" in plan.backends and "amd" in makers:
+        return f"{plan.name} needs ROCm, AMD's developer kit, and it is not complete on this computer."
+    if "cuda" in plan.backends and "nvidia" in makers:
+        return f"{plan.name} needs CUDA, NVIDIA's developer kit, and it is not on this computer."
+    cards = " or ".join(name for key, name in (("cuda", "NVIDIA"), ("hip", "AMD")) if key in plan.backends)
+    return f"{plan.name} only works with {cards} graphics cards, and this computer has none."
+
+
+def free_folder(path):
+    """This folder, or the first like it with a number that is not taken."""
+    def free(place):
+        try:
+            return not place.exists() or place.is_dir() and not any(place.iterdir())
+        except OSError:
+            return False
+    return next(place for place in (path, *(path.with_name(f"{path.name}-{n}") for n in range(2, 999))) if free(place))
+
+
+CAUSES = (  # what the output of a failed build says, its kind, and what to tell the user
+    (r"No space left on device|Disk quota exceeded", "space", "Your disk is full. Free some space, then try again."),
+    (r"internal compiler error: Killed|\bKilled\b|signal: 9|out of memory|Cannot allocate memory|bad_alloc", "memory",
+     "Your computer ran out of memory while building. Close other programs, then try again."),
+    (r"Could not resolve host|Failed to connect to|Connection (?:timed out|reset|refused)|unable to access|early EOF|RPC failed|"
+     r"failed to download|Temporary failure in name resolution", "network", "The connection to the internet failed. Check it, then try again."),
+    (r"Failed to find nvcc|No CUDA toolset found|CUDA_COMPILER-NOTFOUND|Could NOT find CUDA", "tool",
+     "The build asked for CUDA, NVIDIA's developer kit, which is not on this computer. With an AMD card it has to be built in another way, if the engine can do that."),
+    (r"CMake [\d.]+ or higher is required|requires rustc|lock file version .* requires", "tool", "One of the building tools on this computer is too old for this engine."),
+    (r"fatal error: '?([^\s:']+)'?(?::| file) (?:No such file|not found)|(\S+): command not found|"
+     r"CMake Error(?:.*\n){1,8}?.*(?:Could NOT find|Could not find a package configuration file provided by) \"?([\w-]+)", "tool",
+     "Something that the build needs is missing on this computer: {}."),
+)
+
+
+def cause(text):
+    """(kind, a sentence for the user) for the output of a build that failed. The kind is "" if the app does not know it."""
+    text = re.sub(r"\x1b\[[\d;]*m", "", text)
+    for pattern, kind, words in CAUSES:
+        if found := re.search(pattern, text, re.I if kind == "network" else 0):
+            return kind, words.format(next(filter(None, found.groups()), ""))
+    line = next((line.strip() for line in text.splitlines() if re.search(r"\berror\b", line, re.I)), "")
+    if said := re.search(r"CMake Error at .*\(message\):\s*\n((?:[ \t]+\S.*\n?)+)", text):
+        line = " ".join(said[1].split())  # CMake puts what it has to say below
+    return "", "The app does not know this error" + (f":\n{line[:300]}" if line else ".")
+
+
+def log_of(job):
+    return job.with_suffix(".log")
+
+
+def forget(job):
+    """Remove the files of a build. Returns the end of what it wrote, if that was kept."""
+    try:
+        with log_of(job).open("rb") as file:
+            file.seek(max(0, os.fstat(file.fileno()).st_size - 400_000))
+            text = file.read().decode(errors="replace")
+    except OSError:
+        text = ""
+    log_of(job).unlink(missing_ok=True)
+    job.unlink(missing_ok=True)
+    return text
 
 
 def how_to_install(missing):
@@ -427,7 +542,8 @@ def check_folder(folder):
     return path
 
 
-# $1 job file, $2 Python, $3 this file, $4 address, $5 branch, $6 folder, $7 command
+# $1 job file, $2 Python, $3 this file, $4 address, $5 branch, $6 folder, $7 command, $8 file that keeps the output or "",
+# $9 "" to download, "same" to go on with a build that failed, "new" to build what is there from the start
 SCRIPT = '''job=$1; python=$2; self=$3
 "$python" "$self" "$job" start $$ || exit 1
 fail() {
@@ -437,14 +553,19 @@ fail() {
   exit 1
 }
 folder=$6
-printf 'Downloading %s\\n\\n' "$4"
-branch=(); [ -n "$5" ] && branch=(--branch "$5")
-mkdir -p -- "$(dirname -- "$6")" && git clone "${branch[@]}" -- "$4" "$6" || fail download-failed "The download FAILED."
+kept() { if [ -n "$log" ]; then "$@" 2>&1 | tee -a -- "$log"; else "$@"; fi; }
+set -o pipefail; log=$8
+if [ -z "$9" ]; then
+  printf 'Downloading %s\\n\\n' "$4"
+  branch=(); [ -n "$5" ] && branch=(--branch "$5")
+  mkdir -p -- "$(dirname -- "$6")" && kept git clone ${log:+--progress} "${branch[@]}" -- "$4" "$6" || fail download-failed "The download FAILED."
+fi
 cd -- "$6" || fail download-failed "The folder is gone."
 if [ -n "$7" ]; then
   "$python" "$self" "$job" build
   printf '\\n%s\\n\\n' "$7"
-  nice bash -c "$7" || fail build-failed "The build FAILED."
+  [ "$9" = new ] && [ -f build/CMakeCache.txt ] && rm -rf -- build
+  kept nice bash -c "$7" || fail build-failed "The build FAILED."
 fi
 "$python" "$self" "$job" done
 printf '\\nDone. Tokenburner adds the engine to its list.\\n'
@@ -452,16 +573,20 @@ read -rp "Press Enter to close."'''
 STATES = "wait", "start", "build", "done", "download-failed", "build-failed"
 
 
-def begin(name, address, branch, folder, build, own, show=False):
+def begin(name, address, branch, folder, build, own, show=False, first=None, again=""):
     """Write down a build. Returns its file and the command line for a terminal.
 
     own: the user wrote the build command. show: open the folder when it is done.
+    first: for the user's first engine, the backends tried so far; its output is kept to explain a failure.
+    again: "same" or "new" to build in a folder that an earlier try downloaded.
     """
     JOBS.mkdir(parents=True, exist_ok=True)
     job = JOBS / f"{time.time_ns()}.json"
     url = engine_update.github(address)[0]
-    save(job, {"name": name, "repo": address, "folder": str(folder), "build": build, "own": own, "show": show, "state": "wait", "pid": 0, "since": time.time()})
-    return job, ["bash", "-c", SCRIPT, "build", str(job), sys.executable, os.path.abspath(__file__), url, branch, str(folder), build]
+    save(job, {"name": name, "repo": address, "folder": str(folder), "build": build, "own": own, "show": show, "state": "wait", "pid": 0, "since": time.time(),
+               "first": first is not None, "tried": list(first or ())})
+    return job, ["bash", "-c", SCRIPT, "build", str(job), sys.executable, os.path.abspath(__file__), url, branch, str(folder), build,
+                 str(log_of(job)) if first is not None else "", again]
 
 
 def save(job, item):
